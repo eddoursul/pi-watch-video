@@ -6,8 +6,9 @@ Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash.
 
 pi's messages carry text and pictures only, and its `read` tool reads a video as text. This extension sends a video
 as the server takes it: a `video_url` part in a Chat Completions request, a `video` block in an Anthropic Messages
-one. Either holds the file's `file://` URL in place of its bytes: the server reads the file itself, so a video of
-any size costs a path in each request, and the session keeps only the path.
+one. Either holds a `file://` URL in place of the file's bytes: the server reads the file itself, from this
+computer's disk or a network share, so a video of any size costs a path in each request, and the session keeps
+only the path.
 
 ## Install
 
@@ -29,8 +30,12 @@ the new text.
 The tool shows a video only when all of these hold. Otherwise it fails, and the model sees why.
 
 - The model's provider has `"api": "openai-completions"` or `"api": "anthropic-messages"` in `models.json`.
-- Its server is on this computer, since it reads the file. Its `baseUrl` names localhost, a 127.x address, `::1`,
-  this computer's name or one of its addresses.
+- The server can reach the file. A server on this computer reads its path; its `baseUrl` names localhost, a 127.x
+  address, `::1`, this computer's name or one of its addresses. A server on another computer reads a network share's
+  path: the video's own when it is one (`\\nas\video\talk.mp4`), else, on Windows, the path through this computer's
+  shared folder or mapped drive that holds the file (`E:\Films\talk.mp4` in a folder shared as `Films` is
+  `\\this-pc\Films\talk.mp4`). The share must let the server's account read it. Lamina reads shares on Windows; on
+  Linux it refuses a share's path (a share mounted there has a local path, which this extension does not know).
 - The server's model list gives the model `video` among its `architecture.input_modalities` (or
   `input_modalities`). The list is `GET <baseUrl>/models`, or `<baseUrl>/v1/models` for Anthropic Messages, whose
   base URL has no `/v1`. pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
@@ -73,11 +78,12 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
   Lamina reads the two alike: the tool results, then a user message with the video. Every request carries every
   video still in the conversation, the same each time, so the server's prompt cache holds.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
-  model is another one, or the file is gone or has changed since it was watched.
+  model is another one, the file is gone or has changed since it was watched, or the server is on another computer
+  and no share holds the file.
 - The result tells the model whether it hears the sound: only if the server's list has `audio` among the model's
   input modalities. Lamina's models see the frames alone.
-
-The server must read the same paths as pi, so a server on another computer gets no video.
+- This computer's shared folders (not the administrative `C$` ones) and mapped drives come from Windows PowerShell
+  (`Get-CimInstance Win32_Share`, `Win32_MappedLogicalDisk`), asked once a session, only for a server elsewhere.
 
 ## Development
 

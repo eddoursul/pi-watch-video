@@ -5,9 +5,12 @@ import {
   describeVideo,
   inputModalities,
   isLocalHost,
+  isSharePath,
   isVideoApi,
   modelsUrl,
   probeFacts,
+  sharedPath,
+  sharesOf,
   type VideoPart,
 } from "../core.ts";
 
@@ -167,6 +170,53 @@ describe("isLocalHost", () => {
   it("refuses others", () => {
     for (const url of ["https://api.openai.com/v1", "http://192.0.2.1:8082/v1", "not a url"])
       assert.equal(isLocalHost(url), false, url);
+  });
+});
+
+describe("network shares", () => {
+  const shares = sharesOf(
+    {
+      shares: [
+        { Name: "Media", Path: "E:\\Collections.Media" },
+        { Name: "Films", Path: "E:\\Collections.Media\\Short Films" },
+        { Name: "E", Path: "E:\\" },
+        { Name: "Empty", Path: "" },
+      ],
+      drives: [{ DeviceID: "Z:", ProviderName: "\\\\nas\\video" }, { DeviceID: "Y:", ProviderName: "" }],
+    },
+    "this-pc",
+  );
+
+  it("reads PowerShell's shared folders and mapped drives", () => {
+    assert.deepEqual(shares, [
+      { path: "E:\\Collections.Media", unc: "\\\\this-pc\\Media" },
+      { path: "E:\\Collections.Media\\Short Films", unc: "\\\\this-pc\\Films" },
+      { path: "E:\\", unc: "\\\\this-pc\\E" },
+      { path: "Z:\\", unc: "\\\\nas\\video" },
+    ]);
+    assert.deepEqual(sharesOf({}, "pc"), []);
+    assert.deepEqual(sharesOf({ shares: { Name: "x" } }, "pc"), []);
+  });
+
+  it("knows a share's path from a device's", () => {
+    for (const p of ["\\\\nas\\video\\a.mkv", "//nas/video/a.mkv", "\\\\192.168.1.20\\E$\\a.mkv"])
+      assert.equal(isSharePath(p), true, p);
+    for (const p of ["\\\\.\\pipe\\x", "\\\\?\\C:\\a.mkv", "E:\\a.mkv", "/home/a.mkv", "\\\\nas", "\\\\nas\\"])
+      assert.equal(isSharePath(p), false, p);
+  });
+
+  it("gives a file the path of the deepest share that holds it", () => {
+    const cases: [string, string | undefined][] = [
+      ["E:\\Collections.Media\\Short Films\\Duet\\a.mkv", "\\\\this-pc\\Films\\Duet\\a.mkv"],
+      ["e:/collections.media/short films/a.mkv", "\\\\this-pc\\Films\\a.mkv"],
+      ["E:\\Collections.Media\\Other\\a.mkv", "\\\\this-pc\\Media\\Other\\a.mkv"],
+      ["E:\\Collections.Media2\\a.mkv", "\\\\this-pc\\E\\Collections.Media2\\a.mkv"],
+      ["Z:\\films\\a.mkv", "\\\\nas\\video\\films\\a.mkv"],
+      ["\\\\nas\\other\\a.mkv", "\\\\nas\\other\\a.mkv"],
+      ["D:\\Videos\\a.mkv", undefined],
+    ];
+    for (const [file, unc] of cases) assert.equal(sharedPath(file, shares), unc, file);
+    assert.equal(sharedPath("E:\\Collections.Media2\\a.mkv", shares.slice(0, 2)), undefined);
   });
 });
 

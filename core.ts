@@ -115,6 +115,63 @@ export function attachVideos(
   return out ? { ...(payload as Json), messages: out } : undefined;
 }
 
+/** A folder of this computer that other computers reach by a network path: a shared folder or a mapped drive. */
+export interface Share {
+  /** The folder's local path (`E:\Films`, `Z:\`). */
+  path: string;
+  /** Its network path (`\\this-pc\Films`, `\\nas\media`). */
+  unc: string;
+}
+
+/** Whether a path is a network share's (`\\host\share\...`, `//host/share/...`), not a Windows device's (`\\.\`). */
+export function isSharePath(path: string): boolean {
+  const m = /^[\\/]{2}([^\\/]+)[\\/][^\\/]/.exec(path);
+  return m !== null && m[1] !== "." && m[1] !== "?";
+}
+
+/**
+ * The network path a server on another computer reads a file by: the path itself when it is a share's, else its
+ * share's path through the deepest of `shares` that holds it. Undefined when no share holds it.
+ */
+export function sharedPath(path: string, shares: readonly Share[]): string | undefined {
+  if (isSharePath(path)) return path;
+  const file = path.replace(/\//g, "\\");
+  let best: { root: string; unc: string } | undefined;
+  for (const s of shares) {
+    const root = s.path.replace(/\//g, "\\").replace(/\\+$/, "");
+    const inside =
+      file.toLowerCase().startsWith(root.toLowerCase()) && (file.length === root.length || file[root.length] === "\\");
+    if (root !== "" && inside && (!best || root.length > best.root.length)) best = { root, unc: s.unc };
+  }
+  return best && best.unc.replace(/\\+$/, "") + file.slice(best.root.length);
+}
+
+/** Windows PowerShell's script that lists this computer's shared folders (not the administrative ones) and the
+ *  user's mapped drives, as the JSON {@link sharesOf} reads. */
+export const SHARES_SCRIPT =
+  "[Console]::OutputEncoding = [Text.Encoding]::UTF8; ConvertTo-Json -Compress -Depth 3 -InputObject @{ " +
+  "shares = @(Get-CimInstance Win32_Share -Filter 'Type = 0' | Select-Object Name, Path); " +
+  "drives = @(Get-CimInstance Win32_MappedLogicalDisk | Select-Object DeviceID, ProviderName) }";
+
+/**
+ * The shares of PowerShell's `{shares: Win32_Share (Name, Path)[], drives: Win32_MappedLogicalDisk (DeviceID,
+ * ProviderName)[]}`: a shared folder by this computer's name (`host`), a mapped drive by its provider's path.
+ */
+export function sharesOf(cim: unknown, host: string): Share[] {
+  const rows = (key: string) => {
+    const list = (cim as Json | null)?.[key];
+    return (Array.isArray(list) ? list : []).filter((r): r is Json => typeof r === "object" && r !== null);
+  };
+  const out: Share[] = [];
+  for (const s of rows("shares"))
+    if (typeof s.Name === "string" && typeof s.Path === "string" && s.Path !== "")
+      out.push({ path: s.Path, unc: `\\\\${host}\\${s.Name}` });
+  for (const d of rows("drives"))
+    if (typeof d.DeviceID === "string" && typeof d.ProviderName === "string" && isSharePath(`${d.ProviderName}\\x`))
+      out.push({ path: `${d.DeviceID}\\`, unc: d.ProviderName });
+  return out;
+}
+
 /** Whether a base URL's host is this computer, whose files the server can then read. */
 export function isLocalHost(baseUrl: string): boolean {
   let host: string;

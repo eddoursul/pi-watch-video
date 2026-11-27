@@ -4,16 +4,17 @@
  *
  * pi's messages have no video content, so the tool's result is text, with the file's path, size and time in its
  * details. Before each request the `context` hook checks the model (Chat Completions or Anthropic Messages, a server
- * on this computer whose model list gives it "video") and the file (unchanged since it was watched); the request hook
- * then attaches the video after the tool's result, as pi attaches a tool result's images: an OpenAI `video_url` part
- * in a user message, or a `video` block in the user message of the tool results, with the file's `file://` URL. The
- * server reads the file itself: nothing is encoded or sent but the path. A video that cannot be shown gets a note in
- * its result instead.
+ * whose model list gives it "video") and the file (unchanged since it was watched); the request hook then attaches
+ * the video after the tool's result, as pi attaches a tool result's images: an OpenAI `video_url` part in a user
+ * message, or a `video` block in the user message of the tool results, with a `file://` URL. The server reads the
+ * file itself, nothing is encoded or sent but the path: the file's own for a server on this computer, a network
+ * share's for one elsewhere (the path itself, or through this computer's shared folder or mapped drive that holds
+ * it). A video that cannot be shown gets a note in its result instead.
  */
 
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { extname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -27,6 +28,10 @@ import {
   modelsUrl,
   PROBE_ENTRIES,
   probeFacts,
+  SHARES_SCRIPT,
+  type Share,
+  sharedPath,
+  sharesOf,
   type VideoApi,
   type VideoDetails,
   type VideoFacts,
@@ -76,30 +81,58 @@ function modelModalities(ctx: ExtensionContext, model: Model, api: VideoApi, fre
   return asked;
 }
 
-/** The current model's API and whether it hears a video's sound, or why it cannot be shown one. */
-async function videoInput(ctx: ExtensionContext, fresh: boolean): Promise<{ api: VideoApi; sound: boolean } | string> {
+/** The current model's API, whether its server is on this computer and whether it hears a video's sound, or why it
+ *  cannot be shown one. */
+async function videoInput(
+  ctx: ExtensionContext,
+  fresh: boolean,
+): Promise<{ api: VideoApi; local: boolean; sound: boolean } | string> {
   const model = ctx.model;
   if (!model) return "no model is selected";
   const api = model.api;
   if (!isVideoApi(api))
     return `${model.id} is served through pi's ${api} API (videos go to openai-completions and anthropic-messages)`;
-  if (!isLocalHost(model.baseUrl))
-    return `${model.id}'s server (${model.baseUrl}) is not on this computer, so it cannot read the file`;
   const m = await modelModalities(ctx, model, api, fresh);
   if (typeof m === "string") return `${model.id}: ${m}`;
   if (!m.includes("video")) return `${model.id} does not take video (its server lists ${m.join(", ")})`;
-  return { api, sound: m.includes("audio") };
+  return { api, local: isLocalHost(model.baseUrl), sound: m.includes("audio") };
 }
 
-/** Why a watched video's file cannot be shown now. */
-async function fileProblem(d: VideoDetails): Promise<string | undefined> {
+/** This computer's shared folders and mapped drives (Windows), asked once a session: none where asking fails. */
+let shares: Promise<Share[]> | undefined;
+
+function localShares(): Promise<Share[]> {
+  shares ??= new Promise((done) => {
+    const args = ["-NoProfile", "-NonInteractive", "-Command", SHARES_SCRIPT];
+    execFile("powershell.exe", args, { timeout: 30_000, windowsHide: true }, (err, stdout) => {
+      let found: Share[] = [];
+      try {
+        if (!err) found = sharesOf(JSON.parse(String(stdout).replace(/^\uFEFF/, "")), hostname());
+      } catch {}
+      if (err) shares = undefined;   // asked again next time
+      done(found);
+    });
+  });
+  return shares;
+}
+
+/** The URL the model's server reads a file by: its path on this computer's server, else its network path's. */
+async function serverUrl(path: string, local: boolean): Promise<string | undefined> {
+  if (local) return pathToFileURL(path).href;
+  const unc = process.platform === "win32" ? sharedPath(path, await localShares()) : undefined;
+  return unc && pathToFileURL(unc).href;
+}
+
+/** The URL a watched video is attached by now, or why it is not shown. */
+async function videoUrl(d: VideoDetails, local: boolean): Promise<{ url: string } | string> {
   try {
     const s = await stat(d.path);
     if (s.size !== d.size || s.mtimeMs !== d.mtimeMs) return "the file changed after it was watched (watch it again)";
   } catch {
     return "the file is no longer there";
   }
-  return undefined;
+  const url = await serverUrl(d.path, local);
+  return url ? { url } : "the model's server is on another computer, and the file is on no network share";
 }
 
 function resolvePath(input: string, cwd: string): string {
@@ -165,6 +198,11 @@ export default function watchVideo(pi: ExtensionAPI) {
       if (!s.isFile()) throw new Error(`${path} is not a file`);
       const input = await videoInput(ctx, true);
       if (typeof input === "string") throw new Error(`The video cannot be shown: ${input}.`);
+      if (!(await serverUrl(path, input.local)))
+        throw new Error(
+          `The video cannot be shown: the model's server (${ctx.model?.baseUrl}) is on another computer, and ${path} ` +
+            "is on no network share. Share its folder, or name the video by its network path (\\\\host\\share\\...).",
+        );
       const details: VideoDetails = { path, size: s.size, mtimeMs: s.mtimeMs, ...(await probe(path, signal)) };
       return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
     },
@@ -178,11 +216,11 @@ export default function watchVideo(pi: ExtensionAPI) {
     const videos = new Map<string, VideoPart>();
     let noted = false;
     for (const m of watched) {
-      const why = typeof input === "string" ? input : await fileProblem(m.details);
-      if (why) {
-        m.content.push({ type: "text", text: `[The video is not shown: ${why}.]` });
+      const shown = typeof input === "string" ? input : await videoUrl(m.details, input.local);
+      if (typeof shown === "string") {
+        m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
         noted = true;
-      } else videos.set(m.toolCallId, { path: m.details.path, url: pathToFileURL(m.details.path).href });
+      } else videos.set(m.toolCallId, { path: m.details.path, url: shown.url });
     }
     if (videos.size > 0 && typeof input !== "string" && ctx.model)
       pending = { model: ctx.model.id, api: input.api, videos };
