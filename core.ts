@@ -15,15 +15,24 @@ export interface VideoDetails {
   duration?: number;
   width?: number;
   height?: number;
+  /** The video stream's first time (ffprobe's start_time), where its frames are sought from. */
+  offset?: number;
+  /** The part watched, seconds from the start. */
+  start?: number;
+  end?: number;
+  /** The times of the frames the result holds as pictures, for a model that takes no video. */
+  frames?: number[];
 }
 
 /** What ffprobe tells of a video. */
-export type VideoFacts = Pick<VideoDetails, "duration" | "width" | "height">;
+export type VideoFacts = Pick<VideoDetails, "duration" | "width" | "height" | "offset">;
 
-/** A video to attach: its file's path (the label) and the URL the server reads it from. */
+/** A video to attach: its file's path (the label), the URL the server reads it from, the part watched. */
 export interface VideoPart {
   path: string;
   url: string;
+  start?: number;
+  end?: number;
 }
 
 /** The provider APIs whose requests get videos: pi's Chat Completions and Anthropic Messages. */
@@ -42,12 +51,17 @@ export function modelsUrl(baseUrl: string, api: VideoApi): string {
 
 type Json = Record<string, unknown>;
 
-/** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape. */
+/** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape; a
+ *  part of it by qwen-vl-utils' `video_start` and `video_end` (seconds), which Lamina reads beside either. */
 function videoParts(video: VideoPart, api: VideoApi): Json[] {
   const label = { type: "text", text: `Attached video from tool result: ${video.path}` };
-  return api === "anthropic-messages"
-    ? [label, { type: "video", source: { type: "url", url: video.url } }]
-    : [label, { type: "video_url", video_url: { url: video.url } }];
+  const part: Json =
+    api === "anthropic-messages"
+      ? { type: "video", source: { type: "url", url: video.url } }
+      : { type: "video_url", video_url: { url: video.url } };
+  if (video.start !== undefined) part.video_start = video.start;
+  if (video.end !== undefined) part.video_end = video.end;
+  return [label, part];
 }
 
 function isTool(m: unknown): boolean {
@@ -212,7 +226,7 @@ export function inputModalities(list: unknown, modelId: string): string[] | unde
 
 /** ffprobe's entries for a file whose facts {@link probeFacts} reads (`-show_entries`, with `-of json`). */
 export const PROBE_ENTRIES =
-  "format=format_name,duration:stream=codec_type,width,height:stream_disposition=attached_pic";
+  "format=format_name,duration:stream=codec_type,width,height,start_time:stream_disposition=attached_pic";
 
 /** A video's facts by ffprobe's JSON of {@link PROBE_ENTRIES}, or why the file is not a video. */
 export function probeFacts(probe: unknown): VideoFacts | string {
@@ -226,16 +240,25 @@ export function probeFacts(probe: unknown): VideoFacts | string {
   );
   if (!video) return "it has no video stream";
   const duration = Number(format?.duration);
+  const offset = Number(video.start_time);
   const facts: VideoFacts = {};
   if (Number.isFinite(duration) && duration > 0) facts.duration = duration;
   if (typeof video.width === "number" && typeof video.height === "number") {
     facts.width = video.width;
     facts.height = video.height;
   }
+  if (Number.isFinite(offset) && offset !== 0) facts.offset = offset;
   return facts;
 }
 
-function clock(seconds: number): string {
+/** The times of the frames shown as pictures: the middles of equal pieces of the part, one every 5 seconds, 4 to 16. */
+export function frameTimes(start: number, end: number): number[] {
+  const n = Math.min(16, Math.max(4, Math.ceil((end - start) / 5)));
+  return Array.from({ length: n }, (_, i) => start + ((i + 0.5) * (end - start)) / n);
+}
+
+/** A time as the results write it: m:ss, or h:mm:ss. */
+export function clock(seconds: number): string {
   const s = Math.round(seconds);
   const mmss = `${Math.floor((s % 3600) / 60)}:${String(s % 60).padStart(2, "0")}`;
   return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss.padStart(5, "0")}` : mmss;
@@ -245,11 +268,29 @@ function megabytes(bytes: number): string {
   return bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} kB`;
 }
 
-/** The tool result's text: the video's facts and where it is shown. */
-export function describeVideo(d: VideoDetails, sound: boolean): string {
+/** The video's facts and the part watched, as the results begin. */
+function videoFacts(d: VideoDetails): string {
   const facts = [d.duration === undefined ? "" : clock(d.duration), d.width ? `${d.width}x${d.height}` : ""]
     .filter((f) => f !== "")
     .concat(megabytes(d.size));
+  const part =
+    d.start === undefined && d.end === undefined
+      ? ""
+      : `, its part from ${clock(d.start ?? 0)} to ${d.end === undefined ? "the end" : clock(d.end)}`;
+  return `Video ${d.path} (${facts.join(", ")})${part}`;
+}
+
+/** The tool result's text for a video the model's server reads. */
+export function describeVideo(d: VideoDetails, sound: boolean): string {
   const what = sound ? "it follows in the next message" : "its frames follow in the next message, without the sound";
-  return `Video ${d.path} (${facts.join(", ")}): ${what}.`;
+  return `${videoFacts(d)}: ${what}.`;
+}
+
+/** The tool result's text for frames shown as pictures (`d.frames`), and why they are. */
+export function describeFrames(d: VideoDetails, why: string): string {
+  const times = (d.frames ?? []).map(clock).join(", ");
+  return (
+    `${videoFacts(d)}: ${why}, so ${d.frames?.length ?? 0} of its frames follow as pictures, in order, at ${times}` +
+    " (without the sound). Watch a shorter part, with start and end, to see more of it."
+  );
 }

@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   attachVideos,
+  clock,
+  describeFrames,
   describeVideo,
+  frameTimes,
   inputModalities,
   isLocalHost,
   isSharePath,
@@ -56,6 +59,24 @@ describe("attachVideos, Chat Completions", () => {
     assert.equal(out.model, "m");
     assert.equal(out.stream, true);
     assert.equal(payload.messages.length, 9, "the payload itself is not changed");
+  });
+
+  it("gives a part by video_start and video_end, in either API", () => {
+    const part = new Map([["d", { ...video("D.mov"), start: 750, end: 840 }]]);
+    const chat = attachVideos(payload, part, "openai-completions");
+    assert.deepEqual((chat?.messages as { content: unknown[] }[])[8].content[1], {
+      type: "video_url",
+      video_url: { url: "file:///D.mov" },
+      video_start: 750,
+      video_end: 840,
+    });
+    const anthropic = {
+      model: "m",
+      messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "d", content: "Video D" }] }],
+    };
+    const blocks = (attachVideos(anthropic, new Map([["d", { ...video("D.mov"), start: 10 }]]), "anthropic-messages")
+      ?.messages as { content: unknown[] }[])[0].content;
+    assert.deepEqual(blocks[2], { type: "video", source: { type: "url", url: "file:///D.mov" }, video_start: 10 });
   });
 
   it("leaves a payload without the videos' tool results alone", () => {
@@ -231,6 +252,10 @@ describe("probeFacts", () => {
       format: { duration: "172.413000" },
     };
     assert.deepEqual(probeFacts(probe), { duration: 172.413, width: 1280, height: 720 });
+    probe.streams[2] = { ...probe.streams[2], start_time: "0.080000" };
+    assert.deepEqual(probeFacts(probe), { duration: 172.413, width: 1280, height: 720, offset: 0.08 });
+    probe.streams[2] = { ...probe.streams[2], start_time: "0.000000" };
+    assert.deepEqual(probeFacts(probe), { duration: 172.413, width: 1280, height: 720 });
   });
 
   it("names a file without video", () => {
@@ -266,5 +291,39 @@ describe("describeVideo", () => {
       "Video D:/v.mkv (1:02:05, 1280x720, 64.1 MB): it follows in the next message.",
     );
     assert.equal(describeVideo({ path: "v.ts", size: 900, mtimeMs: 1 }, false).split(":")[0], "Video v.ts (1 kB)");
+  });
+
+  it("names the part watched", () => {
+    const d = { path: "v.mkv", size: 2e6, mtimeMs: 1, duration: 3725, start: 750, end: 840 };
+    assert.equal(
+      describeVideo(d, false),
+      "Video v.mkv (1:02:05, 2.0 MB), its part from 12:30 to 14:00: its frames follow in the next message, without " +
+        "the sound.",
+    );
+    assert.match(describeVideo({ ...d, end: undefined }, false), /its part from 12:30 to the end:/);
+    assert.match(describeVideo({ ...d, start: undefined }, false), /its part from 0:00 to 14:00:/);
+  });
+});
+
+describe("frames as pictures", () => {
+  it("takes the middles of equal pieces, one every 5 seconds, 4 to 16", () => {
+    assert.deepEqual(frameTimes(60, 80), [62.5, 67.5, 72.5, 77.5]);
+    assert.deepEqual(frameTimes(0, 6), [0.75, 2.25, 3.75, 5.25]);
+    const film = frameTimes(0, 222.865);
+    assert.equal(film.length, 16);
+    assert.ok(Math.abs(film[0] - 222.865 / 32) < 1e-9 && Math.abs(film[15] - (222.865 * 31) / 32) < 1e-9);
+    assert.equal(frameTimes(0, 42).length, 9);
+  });
+
+  it("says what the pictures are and when", () => {
+    const d = { path: "v.mkv", size: 2e6, mtimeMs: 1, duration: 80, frames: [62.5, 67.5, 72.5, 77.5], start: 60 };
+    assert.equal(
+      describeFrames(d, "the model takes no video"),
+      "Video v.mkv (1:20, 2.0 MB), its part from 1:00 to the end: the model takes no video, so 4 of its frames " +
+        "follow as pictures, in order, at 1:03, 1:08, 1:13, 1:18 (without the sound). Watch a shorter part, with " +
+        "start and end, to see more of it.",
+    );
+    assert.equal(clock(59.4), "0:59");
+    assert.equal(clock(3600), "1:00:00");
   });
 });

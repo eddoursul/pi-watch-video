@@ -25,9 +25,23 @@ with the path. The result gives the video's length, frame size and file size, an
 message. Later turns of the conversation show it again; Lamina keeps the video encoded, so the next turn reads only
 the new text.
 
-## What the model needs
+`start` and `end` (seconds) watch a part. A model's budget for a video is the same for a part as for the whole (about
+12,300 tokens with Lamina's Qwen models), so a short part's frames are larger and closer together: an hour-long talk
+watched whole gives frames too small to read slides, a two-minute part of it three times the pixels a frame. The
+model can watch the whole first, then the parts that matter.
 
-The tool shows a video only when all of these hold. Otherwise it fails, and the model sees why.
+## Models that take pictures but no video
+
+A model that cannot be shown the video but reads pictures (`"input": ["text", "image"]`) gets frames of it instead:
+one every 5 seconds of the part, 4 to 16, each at most 768 pixels a side, in the tool's result with their times.
+Claude, Inkling 2 Mini and any other vision model so watch too, and so does a video model whose server cannot reach
+the file. pi sends the pictures as it sends any tool result's, and keeps them in the session. It takes ffmpeg and
+ffprobe on the PATH.
+
+## What the model needs to be shown the video
+
+The tool shows the video itself only when all of these hold. Otherwise it shows its frames as pictures, as above, or
+fails, and the model sees why.
 
 - The model's provider has `"api": "openai-completions"` or `"api": "anthropic-messages"` in `models.json`.
 - The server can reach the file. A server on this computer reads its path; its `baseUrl` names localhost, a 127.x
@@ -75,8 +89,11 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
   - Anthropic Messages: after the `tool_result` blocks of their user message,
     `{"type": "video", "source": {"type": "url", "url": "file:///..."}}`.
 
-  Lamina reads the two alike: the tool results, then a user message with the video. Every request carries every
-  video still in the conversation, the same each time, so the server's prompt cache holds.
+  A part adds `"video_start"` and `"video_end"` (seconds, the keys of Qwen's `qwen-vl-utils`) beside the part's
+  `"type"`. Lamina reads the two shapes alike: the tool results, then a user message with the video. Every request
+  carries every video still in the conversation, the same each time, so the server's prompt cache holds.
+- Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, from the stream's own start
+  time, as JPEG; they are the tool result's own pictures, which the requests carry as they are.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
   model is another one, the file is gone or has changed since it was watched, or the server is on another computer
   and no share holds the file.

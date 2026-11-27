@@ -21,7 +21,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import {
   attachVideos,
+  clock,
+  describeFrames,
   describeVideo,
+  frameTimes,
   inputModalities,
   isLocalHost,
   isVideoApi,
@@ -170,9 +173,40 @@ function probe(path: string, signal: AbortSignal | undefined): Promise<VideoFact
   });
 }
 
+/** A frame at `at` seconds of the stream's time as a JPEG, its pixels square, at most 768 pixels a side. */
+function frameJpeg(path: string, at: number, signal: AbortSignal | undefined): Promise<Buffer> {
+  const scale = "scale=iw*sar:ih,setsar=1,scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease";
+  const args = ["-nostdin", "-v", "error", "-ss", at.toFixed(3), "-i", path, "-map", "0:V:0", "-frames:v", "1"];
+  args.push("-vf", scale, "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1");
+  const options = { signal, encoding: "buffer" as const, timeout: 60_000, maxBuffer: 16 << 20, windowsHide: true };
+  return new Promise((done, fail) => {
+    execFile("ffmpeg", args, options, (err, stdout, stderr) => {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") fail(new Error("ffmpeg is not on the PATH"));
+      else if (err || stdout.length === 0) {
+        const line = String(stderr).trim().split("\n")[0] || err?.message;
+        fail(new Error(`ffmpeg gave no frame at ${clock(at)}${line ? `: ${line}` : ""}`));
+      } else done(stdout);
+    });
+  });
+}
+
+/** The frames at `times` (seconds from the video's start) as pictures, four ffmpeg runs at once. */
+async function framePictures(d: VideoDetails, times: number[], signal: AbortSignal | undefined) {
+  const jpegs: Buffer[] = new Array(times.length);
+  let next = 0;
+  const run = async () => {
+    for (let i = next++; i < times.length; i = next++)
+      jpegs[i] = await frameJpeg(d.path, (d.offset ?? 0) + times[i], signal);
+  };
+  await Promise.all(Array.from({ length: Math.min(4, times.length) }, run));
+  return jpegs.map((b) => ({ type: "image" as const, data: b.toString("base64"), mimeType: "image/jpeg" }));
+}
+
 function isWatched(m: unknown): m is { toolCallId: string; content: unknown[]; details: VideoDetails } {
-  const r = m as { role?: string; toolName?: string; isError?: boolean; details?: { path?: unknown } };
-  return r.role === "toolResult" && r.toolName === TOOL && !r.isError && typeof r.details?.path === "string";
+  const r = m as { role?: string; toolName?: string; isError?: boolean; details?: VideoDetails };
+  // (a result of pictures holds its frames itself)
+  return r.role === "toolResult" && r.toolName === TOOL && !r.isError && typeof r.details?.path === "string" &&
+    r.details.frames === undefined;
 }
 
 export default function watchVideo(pi: ExtensionAPI) {
@@ -183,28 +217,52 @@ export default function watchVideo(pi: ExtensionAPI) {
     name: TOOL,
     label: "Watch video",
     description:
-      "Watch a video file on this computer. The video is shown to you in the message after the tool's result: frames " +
-      "sampled across it, each after its time, so you can tell what happens in it and when. Sound is included only " +
-      "where the result says so.",
-    promptSnippet: "Watch a video file: its frames, with their times, are shown to you",
+      "Watch a video file on this computer, or a part of it. The video is shown to you in the message after the " +
+      "tool's result: frames sampled across it, each after its time, so you can tell what happens in it and when (a " +
+      "model that takes no video gets some of its frames as pictures). A part gets as many frames as a whole video, " +
+      "closer together and larger: watch a long video whole first, then the parts that matter. Sound is included " +
+      "only where the result says so.",
+    promptSnippet: "Watch a video file or a part of it: its frames, with their times, are shown to you",
     promptGuidelines: ["Use watch_video, not read, to see a video file (mp4, mkv, webm, mov, avi and others)."],
     parameters: Type.Object({
       path: Type.String({ description: "The video file's path, absolute or relative to the working directory" }),
+      start: Type.Optional(
+        Type.Number({ minimum: 0, description: "Where the part to watch starts, in seconds (750 for 12:30)" }),
+      ),
+      end: Type.Optional(Type.Number({ minimum: 0, description: "Where the part to watch ends, in seconds" })),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const path = resolvePath(params.path, ctx.cwd);
       const s = await stat(path).catch(() => undefined);
       if (!s) throw new Error(`${path} does not exist`);
       if (!s.isFile()) throw new Error(`${path} is not a file`);
-      const input = await videoInput(ctx, true);
-      if (typeof input === "string") throw new Error(`The video cannot be shown: ${input}.`);
-      if (!(await serverUrl(path, input.local)))
-        throw new Error(
-          `The video cannot be shown: the model's server (${ctx.model?.baseUrl}) is on another computer, and ${path} ` +
-            "is on no network share. Share its folder, or name the video by its network path (\\\\host\\share\\...).",
-        );
+      const { start, end } = params;
+      if (start !== undefined && end !== undefined && end <= start) throw new Error("end must be after start");
       const details: VideoDetails = { path, size: s.size, mtimeMs: s.mtimeMs, ...(await probe(path, signal)) };
-      return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
+      if (start !== undefined) details.start = start;
+      if (end !== undefined) details.end = end;
+      const length = details.duration;
+      if (length !== undefined && start !== undefined && start >= length)
+        throw new Error(`The video is ${clock(length)} long: its part cannot start at ${clock(start)}`);
+      const input = await videoInput(ctx, true);
+      const why =
+        typeof input === "string"
+          ? "the model takes no video"
+          : (await serverUrl(path, input.local))
+            ? undefined
+            : "the model's server is on another computer and the file on no network share";
+      if (why === undefined && typeof input !== "string")
+        return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
+      // a model that reads pictures: frames of it as pictures
+      if (!ctx.model?.input.includes("image")) {
+        const share = typeof input === "string" ? "" : " Share its folder, or name the video by its network path.";
+        throw new Error(`The video cannot be shown: ${typeof input === "string" ? input : why}.${share}`);
+      }
+      if (length === undefined)
+        throw new Error(`The video cannot be shown: ${why}, and without ffprobe its frames' times are not known.`);
+      details.frames = frameTimes(start ?? 0, Math.min(end ?? length, length));
+      const pictures = await framePictures(details, details.frames, signal);
+      return { content: [{ type: "text", text: describeFrames(details, why ?? "") }, ...pictures], details };
     },
   });
 
@@ -220,7 +278,10 @@ export default function watchVideo(pi: ExtensionAPI) {
       if (typeof shown === "string") {
         m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
         noted = true;
-      } else videos.set(m.toolCallId, { path: m.details.path, url: shown.url });
+      } else {
+        const { path, start, end } = m.details;
+        videos.set(m.toolCallId, { path, url: shown.url, start, end });
+      }
     }
     if (videos.size > 0 && typeof input !== "string" && ctx.model)
       pending = { model: ctx.model.id, api: input.api, videos };
