@@ -1,0 +1,73 @@
+# pi-watch-video
+
+A [pi](https://pi.dev) extension: the `watch_video` tool shows a video file on this computer to the model, for
+models whose server reads video, such as [Lamina](https://github.com/eddoursul/Lamina)'s Qwen3.8-Flash-Next,
+Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash.
+
+pi's messages carry text and pictures only, and its `read` tool reads a video as text. This extension sends a video
+as OpenAI-compatible servers take it, a `video_url` part, with the file's `file://` URL in place of its bytes: the
+server reads the file itself, so a video of any size costs a path in each request, and the session keeps only the
+path.
+
+## Install
+
+```bash
+pi install git:github.com/eddoursul/pi-watch-video
+```
+
+Or from a clone: `pi install ./pi-watch-video`; for one run, `pi -e ./pi-watch-video`. Tested with pi 1.3.0.
+
+## Use
+
+Ask about a video ("Watch ~/Videos/talk.mp4 and list the slides with their times"). The model calls `watch_video`
+with the path. The result gives the video's length, frame size and file size, and the video follows in the next
+message. Later turns of the conversation show it again; Lamina keeps the video encoded, so the next turn reads only
+the new text.
+
+## What the model needs
+
+The tool shows a video only when all of these hold. Otherwise it fails, and the model sees why.
+
+- The model's provider has `"api": "openai-completions"` in `models.json`.
+- Its server is on this computer, since it reads the file. Its `baseUrl` names localhost, a 127.x address, `::1`,
+  this computer's name or one of its addresses.
+- The server's model list (`GET <baseUrl>/models`) gives the model `video` among its `architecture.input_modalities`
+  (or `input_modalities`). pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
+  lists `video` for the models above when its image encoder and ffmpeg are set up. A list of one model is that model
+  under any name, as Lamina serves it.
+
+A Lamina model in `models.json`:
+
+```json
+{
+  "providers": {
+    "lamina": {
+      "baseUrl": "http://127.0.0.1:8082/v1",
+      "api": "openai-completions",
+      "apiKey": "lamina",
+      "models": [{ "id": "qwen3.8-flash-next", "input": ["text", "image"], "contextWindow": 262144 }]
+    }
+  }
+}
+```
+
+## How it works
+
+- `watch_video` checks the file with ffprobe: it must hold a video stream and not be a picture. Without ffprobe on
+  the PATH, a video's file extension is enough. Then it checks the model as above. Its result is text; the result's
+  details keep the file's path, size and modification time.
+- Before each request, the extension checks the model and the file again. It adds a user message after the tool's
+  result with `{"type": "video_url", "video_url": {"url": "file:///..."}}`, as pi adds a tool result's pictures.
+  Every request carries every video still in the conversation, the same each time, so the server's prompt cache
+  holds.
+- A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
+  model is another one, or the file is gone or has changed since it was watched.
+- The result tells the model whether it hears the sound: only if the server's list has `audio` among the model's
+  input modalities. Lamina's models see the frames alone.
+
+The server must read the same paths as pi, so a server on another computer gets no video.
+
+## Development
+
+`npm test` runs the tests of `core.ts`, the part that runs without pi (Node.js 22.18 or newer runs the TypeScript
+directly).

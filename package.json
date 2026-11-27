@@ -1,0 +1,33 @@
+{
+  "name": "pi-watch-video",
+  "version": "0.1.0",
+  "description": "A Pi extension for reading local video files via multi-modal models",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "video",
+    "lamina"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eddoursul/pi-watch-video.git"
+  },
+  "files": [
+    "index.ts",
+    "core.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/core.test.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

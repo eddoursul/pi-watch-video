@@ -1,0 +1,190 @@
+/**
+ * pi-watch-video: the `watch_video` tool shows a video file on this computer to a model whose server reads video
+ * (Lamina's Qwen and Hy4-flash models).
+ *
+ * pi's messages have no video content, so the tool's result is text, with the file's path, size and time in its
+ * details. Before each request the `context` hook checks the model (Chat Completions, a server on this computer whose
+ * model list gives it "video") and the file (unchanged since it was watched); the request hook then adds a user
+ * message after the tool's result with an OpenAI `video_url` part, the file's `file://` URL, as pi adds a tool
+ * result's images. The server reads the file itself: nothing is encoded or sent but the path. A video that cannot be
+ * shown gets a note in its result instead.
+ */
+
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { extname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  attachVideos,
+  describeVideo,
+  inputModalities,
+  isLocalHost,
+  PROBE_ENTRIES,
+  probeFacts,
+  type VideoDetails,
+  type VideoFacts,
+  type VideoPart,
+} from "./core.ts";
+
+const TOOL = "watch_video";
+
+/** Taken as videos by their extension where ffprobe is not on the PATH. */
+const VIDEO_EXTENSIONS = new Set(
+  ".3gp .avi .flv .m2ts .m4v .mkv .mov .mp4 .mpeg .mpg .mts .ogv .ts .webm .wmv".split(" "),
+);
+
+type Model = NonNullable<ExtensionContext["model"]>;
+
+/** Each server's answer for a model: its input modalities, or why they are not known (not kept: asked again). */
+const modalities = new Map<string, Promise<string[] | string>>();
+
+async function readModalities(ctx: ExtensionContext, model: Model): Promise<string[] | string> {
+  const url = `${model.baseUrl.replace(/\/+$/, "")}/models`;
+  const headers: Record<string, string> = {};
+  const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+  if (auth.ok) {
+    if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
+    for (const [k, v] of Object.entries(auth.headers ?? {})) if (typeof v === "string") headers[k] = v;
+  }
+  try {
+    const r = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) return `its server's model list (${url}) answered ${r.status}`;
+    return inputModalities(await r.json(), model.id) ?? `its server's model list (${url}) does not say what it takes`;
+  } catch (e) {
+    return `its server's model list (${url}) could not be read: ${(e as Error).message}`;
+  }
+}
+
+function modelModalities(ctx: ExtensionContext, model: Model, fresh: boolean): Promise<string[] | string> {
+  const key = `${model.baseUrl}\n${model.id}`;
+  const known = fresh ? undefined : modalities.get(key);
+  if (known) return known;
+  const asked = readModalities(ctx, model);
+  modalities.set(key, asked);
+  void asked.then((r) => {
+    if (typeof r === "string" && modalities.get(key) === asked) modalities.delete(key);
+  });
+  return asked;
+}
+
+/** Whether the current model hears a video's sound, or why it cannot be shown one. */
+async function videoInput(ctx: ExtensionContext, fresh: boolean): Promise<{ sound: boolean } | string> {
+  const model = ctx.model;
+  if (!model) return "no model is selected";
+  if (model.api !== "openai-completions")
+    return `${model.id} is not served through the Chat Completions API (pi's openai-completions)`;
+  if (!isLocalHost(model.baseUrl))
+    return `${model.id}'s server (${model.baseUrl}) is not on this computer, so it cannot read the file`;
+  const m = await modelModalities(ctx, model, fresh);
+  if (typeof m === "string") return `${model.id}: ${m}`;
+  if (!m.includes("video")) return `${model.id} does not take video (its server lists ${m.join(", ")})`;
+  return { sound: m.includes("audio") };
+}
+
+/** Why a watched video's file cannot be shown now. */
+async function fileProblem(d: VideoDetails): Promise<string | undefined> {
+  try {
+    const s = await stat(d.path);
+    if (s.size !== d.size || s.mtimeMs !== d.mtimeMs) return "the file changed after it was watched (watch it again)";
+  } catch {
+    return "the file is no longer there";
+  }
+  return undefined;
+}
+
+function resolvePath(input: string, cwd: string): string {
+  let p = input.trim().replace(/^@/, "");
+  if (/^file:/i.test(p)) return fileURLToPath(p);
+  if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) p = homedir() + p.slice(1);
+  return resolve(cwd, p);
+}
+
+/** The video's facts by ffprobe; none without ffprobe on the PATH, for a file with a video's extension. */
+function probe(path: string, signal: AbortSignal | undefined): Promise<VideoFacts> {
+  const args = ["-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", path];
+  const options = { signal, timeout: 60_000, maxBuffer: 4 << 20, windowsHide: true };
+  return new Promise((done, fail) => {
+    execFile("ffprobe", args, options, (err, stdout, stderr) => {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        if (VIDEO_EXTENSIONS.has(extname(path).toLowerCase())) done({});
+        else fail(new Error(`${path} is not a video by its extension (ffprobe, to look inside, is not on the PATH)`));
+        return;
+      }
+      if (err) {
+        const line = String(stderr).trim().split("\n")[0].replace(`${path}: `, "");   // "<path>: <what is wrong>"
+        fail(new Error(`ffprobe cannot read ${path}: ${line || err.message}`));
+        return;
+      }
+      let facts: VideoFacts | string;
+      try {
+        facts = probeFacts(JSON.parse(String(stdout)));
+      } catch {
+        facts = "ffprobe's answer is not JSON";
+      }
+      if (typeof facts === "string") fail(new Error(`${path} is not a video: ${facts}`));
+      else done(facts);
+    });
+  });
+}
+
+function isWatched(m: unknown): m is { toolCallId: string; content: unknown[]; details: VideoDetails } {
+  const r = m as { role?: string; toolName?: string; isError?: boolean; details?: { path?: unknown } };
+  return r.role === "toolResult" && r.toolName === TOOL && !r.isError && typeof r.details?.path === "string";
+}
+
+export default function watchVideo(pi: ExtensionAPI) {
+  /** The videos the `context` hook chose for its request, which the request hook attaches. */
+  let pending: { model: string; videos: Map<string, VideoPart> } | undefined;
+
+  pi.registerTool({
+    name: TOOL,
+    label: "Watch video",
+    description:
+      "Watch a video file on this computer. The video is shown to you in the message after the tool's result: frames " +
+      "sampled across it, each after its time, so you can tell what happens in it and when. Sound is included only " +
+      "where the result says so.",
+    promptSnippet: "Watch a video file: its frames, with their times, are shown to you",
+    promptGuidelines: ["Use watch_video, not read, to see a video file (mp4, mkv, webm, mov, avi and others)."],
+    parameters: Type.Object({
+      path: Type.String({ description: "The video file's path, absolute or relative to the working directory" }),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const path = resolvePath(params.path, ctx.cwd);
+      const s = await stat(path).catch(() => undefined);
+      if (!s) throw new Error(`${path} does not exist`);
+      if (!s.isFile()) throw new Error(`${path} is not a file`);
+      const input = await videoInput(ctx, true);
+      if (typeof input === "string") throw new Error(`The video cannot be shown: ${input}.`);
+      const details: VideoDetails = { path, size: s.size, mtimeMs: s.mtimeMs, ...(await probe(path, signal)) };
+      return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
+    },
+  });
+
+  pi.on("context", async (event, ctx) => {
+    pending = undefined;
+    const watched = event.messages.filter(isWatched);
+    if (watched.length === 0) return undefined;
+    const input = await videoInput(ctx, false);
+    const videos = new Map<string, VideoPart>();
+    let noted = false;
+    for (const m of watched) {
+      const why = typeof input === "string" ? input : await fileProblem(m.details);
+      if (why) {
+        m.content.push({ type: "text", text: `[The video is not shown: ${why}.]` });
+        noted = true;
+      } else videos.set(m.toolCallId, { path: m.details.path, url: pathToFileURL(m.details.path).href });
+    }
+    if (videos.size > 0 && ctx.model) pending = { model: ctx.model.id, videos };
+    return noted ? { messages: event.messages } : undefined;
+  });
+
+  pi.on("before_provider_request", (event) => {
+    const p = pending;
+    pending = undefined;
+    if (!p || (event.payload as { model?: unknown } | null)?.model !== p.model) return undefined;
+    return attachVideos(event.payload, p.videos);
+  });
+}
