@@ -71,3 +71,7 @@ The server must read the same paths as pi, so a server on another computer gets 
 
 `npm test` runs the tests of `core.ts`, the part that runs without pi (Node.js 22.18 or newer runs the TypeScript
 directly).
+
+## License
+
+MIT

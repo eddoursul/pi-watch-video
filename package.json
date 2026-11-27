@@ -2,6 +2,7 @@
   "name": "pi-watch-video",
   "version": "0.1.0",
   "description": "A Pi extension for reading local video files via multi-modal models",
+  "license": "MIT",
   "type": "module",
   "keywords": [
     "pi-package",
