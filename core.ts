@@ -26,20 +26,36 @@ export interface VideoPart {
   url: string;
 }
 
+/** The provider APIs whose requests get videos: pi's Chat Completions and Anthropic Messages. */
+export const VIDEO_APIS = ["openai-completions", "anthropic-messages"] as const;
+export type VideoApi = (typeof VIDEO_APIS)[number];
+
+export function isVideoApi(api: string): api is VideoApi {
+  return (VIDEO_APIS as readonly string[]).includes(api);
+}
+
+/** A provider's model list: Chat Completions base URLs end in /v1, Anthropic's do not (its client adds /v1/...). */
+export function modelsUrl(baseUrl: string, api: VideoApi): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return api === "anthropic-messages" ? `${base}/v1/models` : `${base}/models`;
+}
+
 type Json = Record<string, unknown>;
+
+/** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape. */
+function videoParts(video: VideoPart, api: VideoApi): Json[] {
+  const label = { type: "text", text: `Attached video from tool result: ${video.path}` };
+  return api === "anthropic-messages"
+    ? [label, { type: "video", source: { type: "url", url: video.url } }]
+    : [label, { type: "video_url", video_url: { url: video.url } }];
+}
 
 function isTool(m: unknown): boolean {
   return (m as Json | null)?.role === "tool";
 }
 
-/**
- * A Chat Completions payload with each run of tool results that holds watched videos followed by a user message of
- * them, as pi follows a tool result's images; `videos` maps a tool call's id to its video. Undefined when the payload
- * has none of them (the payload itself is not changed).
- */
-export function attachVideos(payload: unknown, videos: ReadonlyMap<string, VideoPart>): Json | undefined {
-  const messages = (payload as Json | null)?.messages;
-  if (!Array.isArray(messages) || videos.size === 0) return undefined;
+/** Chat Completions: each run of "tool" messages that holds videos followed by a user message of them. */
+function chatMessages(messages: unknown[], videos: ReadonlyMap<string, VideoPart>): unknown[] | undefined {
   const out: unknown[] = [];
   let attached = false;
   for (let i = 0; i < messages.length; ) {
@@ -51,11 +67,7 @@ export function attachVideos(payload: unknown, videos: ReadonlyMap<string, Video
     for (; i < messages.length && isTool(messages[i]); i++) {
       const id = (messages[i] as Json).tool_call_id;
       const video = typeof id === "string" ? videos.get(id) : undefined;
-      if (video)
-        parts.push(
-          { type: "text", text: `Attached video from tool result: ${video.path}` },
-          { type: "video_url", video_url: { url: video.url } },
-        );
+      if (video) parts.push(...videoParts(video, "openai-completions"));
       out.push(messages[i]);
     }
     if (parts.length > 0) {
@@ -63,7 +75,44 @@ export function attachVideos(payload: unknown, videos: ReadonlyMap<string, Video
       attached = true;
     }
   }
-  return attached ? { ...(payload as Json), messages: out } : undefined;
+  return attached ? out : undefined;
+}
+
+/** Anthropic Messages: the videos after the tool_result blocks of the user message that holds them. */
+function anthropicMessages(messages: unknown[], videos: ReadonlyMap<string, VideoPart>): unknown[] | undefined {
+  // pi's Anthropic requests give a tool call's id in the characters and length Anthropic allows
+  const byId = new Map([...videos].map(([id, v]) => [id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64), v]));
+  let attached = false;
+  const out = messages.map((m) => {
+    const content = (m as Json | null)?.content;
+    if ((m as Json | null)?.role !== "user" || !Array.isArray(content)) return m;
+    const parts = content.flatMap((b: unknown) => {
+      const id = (b as Json | null)?.type === "tool_result" ? (b as Json).tool_use_id : undefined;
+      const video = typeof id === "string" ? byId.get(id) : undefined;
+      return video ? videoParts(video, "anthropic-messages") : [];
+    });
+    if (parts.length === 0) return m;
+    attached = true;
+    return { ...(m as Json), content: [...content, ...parts] };
+  });
+  return attached ? out : undefined;
+}
+
+/**
+ * A payload of the API with the videos of its tool results attached, as pi attaches a tool result's images: after
+ * the tool results, each labelled with its file. `videos` maps a tool call's id to its video. Undefined when the
+ * payload has none of them (the payload itself is not changed). The two shapes reach Lamina's prompt alike: the tool
+ * messages, then a user message with the videos.
+ */
+export function attachVideos(
+  payload: unknown,
+  videos: ReadonlyMap<string, VideoPart>,
+  api: VideoApi,
+): Json | undefined {
+  const messages = (payload as Json | null)?.messages;
+  if (!Array.isArray(messages) || videos.size === 0) return undefined;
+  const out = api === "anthropic-messages" ? anthropicMessages(messages, videos) : chatMessages(messages, videos);
+  return out ? { ...(payload as Json), messages: out } : undefined;
 }
 
 /** Whether a base URL's host is this computer, whose files the server can then read. */

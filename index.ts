@@ -3,11 +3,12 @@
  * (Lamina's Qwen and Hy4-flash models).
  *
  * pi's messages have no video content, so the tool's result is text, with the file's path, size and time in its
- * details. Before each request the `context` hook checks the model (Chat Completions, a server on this computer whose
- * model list gives it "video") and the file (unchanged since it was watched); the request hook then adds a user
- * message after the tool's result with an OpenAI `video_url` part, the file's `file://` URL, as pi adds a tool
- * result's images. The server reads the file itself: nothing is encoded or sent but the path. A video that cannot be
- * shown gets a note in its result instead.
+ * details. Before each request the `context` hook checks the model (Chat Completions or Anthropic Messages, a server
+ * on this computer whose model list gives it "video") and the file (unchanged since it was watched); the request hook
+ * then attaches the video after the tool's result, as pi attaches a tool result's images: an OpenAI `video_url` part
+ * in a user message, or a `video` block in the user message of the tool results, with the file's `file://` URL. The
+ * server reads the file itself: nothing is encoded or sent but the path. A video that cannot be shown gets a note in
+ * its result instead.
  */
 
 import { execFile } from "node:child_process";
@@ -22,8 +23,11 @@ import {
   describeVideo,
   inputModalities,
   isLocalHost,
+  isVideoApi,
+  modelsUrl,
   PROBE_ENTRIES,
   probeFacts,
+  type VideoApi,
   type VideoDetails,
   type VideoFacts,
   type VideoPart,
@@ -41,12 +45,14 @@ type Model = NonNullable<ExtensionContext["model"]>;
 /** Each server's answer for a model: its input modalities, or why they are not known (not kept: asked again). */
 const modalities = new Map<string, Promise<string[] | string>>();
 
-async function readModalities(ctx: ExtensionContext, model: Model): Promise<string[] | string> {
-  const url = `${model.baseUrl.replace(/\/+$/, "")}/models`;
+async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<string[] | string> {
+  const url = modelsUrl(model.baseUrl, api);
   const headers: Record<string, string> = {};
   const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
   if (auth.ok) {
-    if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
+    // the key as the API's client sends it (Lamina takes either)
+    if (auth.apiKey && api === "anthropic-messages") headers["x-api-key"] = auth.apiKey;
+    else if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
     for (const [k, v] of Object.entries(auth.headers ?? {})) if (typeof v === "string") headers[k] = v;
   }
   try {
@@ -58,11 +64,11 @@ async function readModalities(ctx: ExtensionContext, model: Model): Promise<stri
   }
 }
 
-function modelModalities(ctx: ExtensionContext, model: Model, fresh: boolean): Promise<string[] | string> {
-  const key = `${model.baseUrl}\n${model.id}`;
+function modelModalities(ctx: ExtensionContext, model: Model, api: VideoApi, fresh: boolean) {
+  const key = `${api}\n${model.baseUrl}\n${model.id}`;
   const known = fresh ? undefined : modalities.get(key);
   if (known) return known;
-  const asked = readModalities(ctx, model);
+  const asked = readModalities(ctx, model, api);
   modalities.set(key, asked);
   void asked.then((r) => {
     if (typeof r === "string" && modalities.get(key) === asked) modalities.delete(key);
@@ -70,18 +76,19 @@ function modelModalities(ctx: ExtensionContext, model: Model, fresh: boolean): P
   return asked;
 }
 
-/** Whether the current model hears a video's sound, or why it cannot be shown one. */
-async function videoInput(ctx: ExtensionContext, fresh: boolean): Promise<{ sound: boolean } | string> {
+/** The current model's API and whether it hears a video's sound, or why it cannot be shown one. */
+async function videoInput(ctx: ExtensionContext, fresh: boolean): Promise<{ api: VideoApi; sound: boolean } | string> {
   const model = ctx.model;
   if (!model) return "no model is selected";
-  if (model.api !== "openai-completions")
-    return `${model.id} is not served through the Chat Completions API (pi's openai-completions)`;
+  const api = model.api;
+  if (!isVideoApi(api))
+    return `${model.id} is served through pi's ${api} API (videos go to openai-completions and anthropic-messages)`;
   if (!isLocalHost(model.baseUrl))
     return `${model.id}'s server (${model.baseUrl}) is not on this computer, so it cannot read the file`;
-  const m = await modelModalities(ctx, model, fresh);
+  const m = await modelModalities(ctx, model, api, fresh);
   if (typeof m === "string") return `${model.id}: ${m}`;
   if (!m.includes("video")) return `${model.id} does not take video (its server lists ${m.join(", ")})`;
-  return { sound: m.includes("audio") };
+  return { api, sound: m.includes("audio") };
 }
 
 /** Why a watched video's file cannot be shown now. */
@@ -137,7 +144,7 @@ function isWatched(m: unknown): m is { toolCallId: string; content: unknown[]; d
 
 export default function watchVideo(pi: ExtensionAPI) {
   /** The videos the `context` hook chose for its request, which the request hook attaches. */
-  let pending: { model: string; videos: Map<string, VideoPart> } | undefined;
+  let pending: { model: string; api: VideoApi; videos: Map<string, VideoPart> } | undefined;
 
   pi.registerTool({
     name: TOOL,
@@ -177,7 +184,8 @@ export default function watchVideo(pi: ExtensionAPI) {
         noted = true;
       } else videos.set(m.toolCallId, { path: m.details.path, url: pathToFileURL(m.details.path).href });
     }
-    if (videos.size > 0 && ctx.model) pending = { model: ctx.model.id, videos };
+    if (videos.size > 0 && typeof input !== "string" && ctx.model)
+      pending = { model: ctx.model.id, api: input.api, videos };
     return noted ? { messages: event.messages } : undefined;
   });
 
@@ -185,6 +193,6 @@ export default function watchVideo(pi: ExtensionAPI) {
     const p = pending;
     pending = undefined;
     if (!p || (event.payload as { model?: unknown } | null)?.model !== p.model) return undefined;
-    return attachVideos(event.payload, p.videos);
+    return attachVideos(event.payload, p.videos, p.api);
   });
 }

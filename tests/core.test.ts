@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { attachVideos, describeVideo, inputModalities, isLocalHost, probeFacts, type VideoPart } from "../core.ts";
+import {
+  attachVideos,
+  describeVideo,
+  inputModalities,
+  isLocalHost,
+  isVideoApi,
+  modelsUrl,
+  probeFacts,
+  type VideoPart,
+} from "../core.ts";
 
 const video = (path: string): VideoPart => ({ path, url: `file:///${path}` });
 
-describe("attachVideos", () => {
+describe("attachVideos, Chat Completions", () => {
   const payload = {
     model: "m",
     stream: true,
@@ -27,7 +36,7 @@ describe("attachVideos", () => {
       ["c", video("C.mkv")],
       ["d", video("D.mov")],
     ]);
-    const out = attachVideos(payload, videos);
+    const out = attachVideos(payload, videos, "openai-completions");
     assert.ok(out);
     const roles = (out.messages as { role: string }[]).map((m) => m.role);
     const expected = ["system", "user", "assistant", "tool", "tool", "tool", "user", "assistant", "tool", "user"];
@@ -47,10 +56,75 @@ describe("attachVideos", () => {
   });
 
   it("leaves a payload without the videos' tool results alone", () => {
-    assert.equal(attachVideos(payload, new Map([["x", video("X.mp4")]])), undefined);
-    assert.equal(attachVideos(payload, new Map()), undefined);
-    assert.equal(attachVideos({ contents: [] }, new Map([["a", video("A.mp4")]])), undefined);
-    assert.equal(attachVideos(undefined, new Map([["a", video("A.mp4")]])), undefined);
+    assert.equal(attachVideos(payload, new Map([["x", video("X.mp4")]]), "openai-completions"), undefined);
+    assert.equal(attachVideos(payload, new Map(), "openai-completions"), undefined);
+    assert.equal(attachVideos({ contents: [] }, new Map([["a", video("A.mp4")]]), "openai-completions"), undefined);
+    assert.equal(attachVideos(undefined, new Map([["a", video("A.mp4")]]), "openai-completions"), undefined);
+  });
+});
+
+describe("attachVideos, Anthropic Messages", () => {
+  const results = {
+    role: "user",
+    content: [
+      { type: "tool_result", tool_use_id: "a", content: "Video A", is_error: false },
+      { type: "tool_result", tool_use_id: "b", content: [{ type: "text", text: "other" }], is_error: false },
+      { type: "tool_result", tool_use_id: "call_c_7", content: "Video C", is_error: false, cache_control: {} },
+    ],
+  };
+  const payload = {
+    model: "m",
+    system: [{ type: "text", text: "s" }],
+    messages: [
+      { role: "user", content: "watch both" },
+      { role: "assistant", content: [{ type: "tool_use", id: "a" }, { type: "tool_use", id: "b" }] },
+      results,
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+      { role: "user", content: "and?" },
+    ],
+  };
+
+  it("follows the tool results with the videos in their user message", () => {
+    const videos = new Map([
+      ["a", video("A.mp4")],
+      ["call|c.7", video("C.mkv")], // a pi id that Anthropic's characters change
+    ]);
+    const out = attachVideos(payload, videos, "anthropic-messages");
+    assert.ok(out);
+    const messages = out.messages as { role: string; content: unknown }[];
+    assert.equal(messages.length, 5);
+    assert.deepEqual(messages[2], {
+      role: "user",
+      content: [
+        ...results.content,
+        { type: "text", text: "Attached video from tool result: A.mp4" },
+        { type: "video", source: { type: "url", url: "file:///A.mp4" } },
+        { type: "text", text: "Attached video from tool result: C.mkv" },
+        { type: "video", source: { type: "url", url: "file:///C.mkv" } },
+      ],
+    });
+    assert.equal(messages[4], payload.messages[4]);
+    assert.equal(out.system, payload.system);
+    assert.equal(results.content.length, 3, "the payload itself is not changed");
+  });
+
+  it("leaves a payload without the videos' tool results alone", () => {
+    const a = new Map([["a", video("A.mp4")]]);
+    assert.equal(attachVideos(payload, new Map([["x", video("X.mp4")]]), "anthropic-messages"), undefined);
+    assert.equal(attachVideos({ messages: [{ role: "user", content: "hi" }] }, a, "anthropic-messages"), undefined);
+  });
+});
+
+describe("the APIs", () => {
+  it("knows which get videos", () => {
+    assert.equal(isVideoApi("openai-completions"), true);
+    assert.equal(isVideoApi("anthropic-messages"), true);
+    assert.equal(isVideoApi("openai-responses"), false);
+  });
+
+  it("finds the model list", () => {
+    assert.equal(modelsUrl("http://127.0.0.1:8082/v1/", "openai-completions"), "http://127.0.0.1:8082/v1/models");
+    assert.equal(modelsUrl("http://127.0.0.1:8082", "anthropic-messages"), "http://127.0.0.1:8082/v1/models");
   });
 });
 

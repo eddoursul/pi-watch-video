@@ -5,9 +5,9 @@ models whose server reads video, such as [Lamina](https://github.com/eddoursul/L
 Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash.
 
 pi's messages carry text and pictures only, and its `read` tool reads a video as text. This extension sends a video
-as OpenAI-compatible servers take it, a `video_url` part, with the file's `file://` URL in place of its bytes: the
-server reads the file itself, so a video of any size costs a path in each request, and the session keeps only the
-path.
+as the server takes it: a `video_url` part in a Chat Completions request, a `video` block in an Anthropic Messages
+one. Either holds the file's `file://` URL in place of its bytes: the server reads the file itself, so a video of
+any size costs a path in each request, and the session keeps only the path.
 
 ## Install
 
@@ -28,15 +28,16 @@ the new text.
 
 The tool shows a video only when all of these hold. Otherwise it fails, and the model sees why.
 
-- The model's provider has `"api": "openai-completions"` in `models.json`.
+- The model's provider has `"api": "openai-completions"` or `"api": "anthropic-messages"` in `models.json`.
 - Its server is on this computer, since it reads the file. Its `baseUrl` names localhost, a 127.x address, `::1`,
   this computer's name or one of its addresses.
-- The server's model list (`GET <baseUrl>/models`) gives the model `video` among its `architecture.input_modalities`
-  (or `input_modalities`). pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
+- The server's model list gives the model `video` among its `architecture.input_modalities` (or
+  `input_modalities`). The list is `GET <baseUrl>/models`, or `<baseUrl>/v1/models` for Anthropic Messages, whose
+  base URL has no `/v1`. pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
   lists `video` for the models above when its image encoder and ffmpeg are set up. A list of one model is that model
   under any name, as Lamina serves it.
 
-A Lamina model in `models.json`:
+A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi turn its thinking off):
 
 ```json
 {
@@ -45,7 +46,13 @@ A Lamina model in `models.json`:
       "baseUrl": "http://127.0.0.1:8082/v1",
       "api": "openai-completions",
       "apiKey": "lamina",
-      "models": [{ "id": "qwen3.8-flash-next", "input": ["text", "image"], "contextWindow": 262144 }]
+      "models": [{ "id": "qwen3.8-flash-next", "input": ["text", "image"], "reasoning": true }]
+    },
+    "lamina-anthropic": {
+      "baseUrl": "http://127.0.0.1:8082",
+      "api": "anthropic-messages",
+      "apiKey": "lamina",
+      "models": [{ "id": "qwen3.8-flash-next", "input": ["text", "image"], "reasoning": true }]
     }
   }
 }
@@ -56,10 +63,15 @@ A Lamina model in `models.json`:
 - `watch_video` checks the file with ffprobe: it must hold a video stream and not be a picture. Without ffprobe on
   the PATH, a video's file extension is enough. Then it checks the model as above. Its result is text; the result's
   details keep the file's path, size and modification time.
-- Before each request, the extension checks the model and the file again. It adds a user message after the tool's
-  result with `{"type": "video_url", "video_url": {"url": "file:///..."}}`, as pi adds a tool result's pictures.
-  Every request carries every video still in the conversation, the same each time, so the server's prompt cache
-  holds.
+- Before each request, the extension checks the model and the file again, and attaches the video after the tool's
+  result, labelled with its file, as pi attaches a tool result's pictures:
+  - Chat Completions: a user message after the tool results, with
+    `{"type": "video_url", "video_url": {"url": "file:///..."}}`.
+  - Anthropic Messages: after the `tool_result` blocks of their user message,
+    `{"type": "video", "source": {"type": "url", "url": "file:///..."}}`.
+
+  Lamina reads the two alike: the tool results, then a user message with the video. Every request carries every
+  video still in the conversation, the same each time, so the server's prompt cache holds.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
   model is another one, or the file is gone or has changed since it was watched.
 - The result tells the model whether it hears the sound: only if the server's list has `audio` among the model's
