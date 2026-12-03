@@ -1,10 +1,11 @@
 /**
- * pi-watch-video: the `watch_video` tool shows a video file on this computer to a model whose server reads video
- * (Lamina's Qwen and Hy4-flash models).
+ * pi-watch-video: the `watch_video` tool shows a video file on this computer to a model whose server is Lamina and
+ * reads video (Lamina's Qwen and Hy4-flash models); other models that read pictures get its frames.
  *
  * pi's messages have no video content, so the tool's result is text, with the file's path, size and time in its
  * details. Before each request the `context` hook checks the model (Chat Completions or Anthropic Messages, a server
- * whose model list gives it "video") and the file (unchanged since it was watched); the request hook then attaches
+ * whose model list gives it "video" and whose health says Lamina) and the file (unchanged since it was watched); the
+ * request hook then attaches
  * the video after the tool's result, as pi attaches a tool result's images: an OpenAI `video_url` part in a user
  * message, or a `video` block in the user message of the tool results, with a `file://` URL. The server reads the
  * file itself, nothing is encoded or sent but the path: the file's own for a server on this computer, a network
@@ -26,8 +27,10 @@ import {
   describeFrames,
   describeVideo,
   frameTimes,
+  healthUrl,
   inMediaPath,
   inputModalities,
+  isLaminaHealth,
   isLocalHost,
   isVideoApi,
   mediaPathOf,
@@ -73,10 +76,21 @@ async function authHeaders(ctx: ExtensionContext, model: Model, api: VideoApi): 
 }
 
 /** What the model's server's model list says of it: its input modalities, and the folder whose files alone the
- *  server reads (undefined: any file; "": none). */
+ *  server reads (undefined: any file; "": none); and whether the server is Lamina. */
 interface ServerFacts {
   modalities: string[];
   mediaPath?: string;
+  lamina: boolean;
+}
+
+/** Whether the server is Lamina by its health (no answer: not). */
+async function isLamina(url: string, headers: Record<string, string>): Promise<boolean> {
+  try {
+    const r = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+    return r.ok && isLaminaHealth(await r.json());
+  } catch {
+    return false;
+  }
 }
 
 async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<ServerFacts | string> {
@@ -88,7 +102,9 @@ async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi
     const list = await r.json();
     const modalities = inputModalities(list, model.id);
     if (!modalities) return `its server's model list (${url}) does not say what it takes`;
-    return { modalities, mediaPath: mediaPathOf(list, model.id) };
+    // the health asked only of a server that lists video: a cloud provider's is not
+    const lamina = modalities.includes("video") && (await isLamina(healthUrl(model.baseUrl, api), headers));
+    return { modalities, mediaPath: mediaPathOf(list, model.id), lamina };
   } catch (e) {
     return `its server's model list (${url}) could not be read: ${(e as Error).message}`;
   }
@@ -106,13 +122,15 @@ function modelModalities(ctx: ExtensionContext, model: Model, api: VideoApi, fre
   return asked;
 }
 
-/** The current model's API, whether its server is on this computer, whether it hears a video's sound and the folder
- *  whose files alone it reads (undefined: any file; "": none). */
+/** The current model's API, whether its server is on this computer, whether it hears a video's sound, the folder
+ *  whose files alone it reads (undefined: any file; "": none) and whether the server is Lamina, the one server the
+ *  videos go to. */
 interface VideoInput {
   api: VideoApi;
   local: boolean;
   sound: boolean;
   mediaPath?: string;
+  lamina: boolean;
 }
 
 /** The current model's {@link VideoInput}, or why it cannot be shown a video. */
@@ -129,7 +147,8 @@ async function videoInput(
   if (typeof facts === "string") return `${model.id}: ${facts}`;
   const m = facts.modalities;
   if (!m.includes("video")) return `${model.id} does not take video (its server lists ${m.join(", ")})`;
-  return { api, local: isLocalHost(model.baseUrl), sound: m.includes("audio"), mediaPath: facts.mediaPath };
+  const local = isLocalHost(model.baseUrl);
+  return { api, local, sound: m.includes("audio"), mediaPath: facts.mediaPath, lamina: facts.lamina };
 }
 
 /** This computer's shared folders and mapped drives (Windows), asked once a session: none where asking fails. */
@@ -155,13 +174,18 @@ const uploads: Uploads = new Map();
 
 /** The URL the model's server reads a file by: its path on this computer's server, else its network path's (each
  *  where the server's media folder, if it names one, holds it), else an upload to the server (sent once); or why
- *  there is none. */
+ *  there is none (a server that is not Lamina, which reads these otherwise or not at all: isLaminaHealth). */
 async function serverUrl(
   ctx: ExtensionContext,
-  input: Pick<VideoInput, "api" | "local" | "mediaPath">,
+  input: Pick<VideoInput, "api" | "local" | "mediaPath" | "lamina">,
   file: Pick<VideoDetails, "path" | "size" | "mtimeMs">,
   signal?: AbortSignal,
 ): Promise<{ url: string } | string> {
+  if (!input.lamina) {
+    const health = ctx.model ? healthUrl(ctx.model.baseUrl, input.api) : "its /health";
+    return `the model's server is not Lamina (${health} does not answer "service": "lamina"), and this extension ` +
+      "sends videos to Lamina alone";
+  }
   const windows = process.platform === "win32";
   const reads = (path: string) => input.mediaPath === undefined || inMediaPath(path, input.mediaPath, windows);
   if (input.local && reads(file.path)) return { url: pathToFileURL(file.path).href };
@@ -310,7 +334,9 @@ export default function watchVideo(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
       // a model that reads pictures: frames of it as pictures
       if (!ctx.model?.input.includes("image")) {
-        const share = typeof input === "string" ? "" : " Share its folder, or name the video by its network path.";
+        // (a share helps only a Lamina server that cannot reach the file)
+        const share =
+          typeof input === "string" || !input.lamina ? "" : " Share its folder, or name the video by its network path.";
         throw new Error(`The video cannot be shown: ${typeof input === "string" ? input : why}.${share}`);
       }
       if (length === undefined)

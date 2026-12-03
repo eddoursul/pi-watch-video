@@ -1,8 +1,8 @@
 # pi-watch-video
 
 A [pi](https://pi.dev) extension: the `watch_video` tool shows a video file on this computer to the model, for
-models whose server reads video, such as [Lamina](https://github.com/eddoursul/Lamina)'s Qwen3.8-Flash-Next,
-Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash.
+the models a [Lamina](https://github.com/eddoursul/Lamina) server runs that read video: Qwen3.8-Flash-Next,
+Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash. Any other model that reads pictures gets the video's frames.
 
 pi's messages carry text and pictures only, and its `read` tool reads a video as text. This extension sends a video
 as the server takes it: a `video_url` part in a Chat Completions request, a `video` block in an Anthropic Messages
@@ -35,8 +35,8 @@ model can watch the whole first, then the parts that matter.
 
 A model that cannot be shown the video but reads pictures (`"input": ["text", "image"]`) gets frames of it instead:
 one every 5 seconds of the part, 4 to 16, each at most 768 pixels a side, in the tool's result with their times.
-Claude, Inkling 2 Mini and any other vision model so watch too, and so does a video model whose server cannot reach
-the file. pi sends the pictures as it sends any tool result's, and keeps them in the session. It takes ffmpeg and
+Claude, Inkling 2 Mini and any other vision model so watch too, and so does a video model whose server is not
+Lamina or cannot reach the file. pi sends the pictures as it sends any tool result's, and keeps them in the session. It takes ffmpeg and
 ffprobe on the PATH.
 
 ## What the model needs to be shown the video
@@ -63,6 +63,12 @@ fails, and the model sees why.
   base URL has no `/v1`. pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
   lists `video` for the models above when its image encoder and ffmpeg are set up. A list of one model is that model
   under any name, as Lamina serves it.
+- The server is Lamina: its `GET /health` (at the base URL without `/v1`) answers `"service": "lamina"`. Only a
+  server whose list gives `video` is asked. What the extension sends is in Lamina's terms: a `file://` URL of any
+  file its `meta.media_path` allows, a share's path, an upload's reference, a part's `video_start` and `video_end`,
+  an Anthropic `video` block. Another server that lists video reads these otherwise or not at all (mainline
+  llama.cpp reads a `file://` URL only with its `--media-path`, as a path inside that folder, keeps no uploads and
+  ignores a part's keys), so its models get frames.
 
 A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi turn its thinking off):
 
@@ -105,8 +111,8 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
 - Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, from the stream's own start
   time, as JPEG; they are the tool result's own pictures, which the requests carry as they are.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
-  model is another one, the file is gone or has changed since it was watched, or the server is on another computer,
-  no share holds the file and it cannot be uploaded there (a server that takes no uploads, a file over its limit).
+  model is another one (or its server is not Lamina), the file is gone or has changed since it was watched, or the
+  server is on another computer, no share holds the file and it cannot be uploaded there (a file over its limit).
 - The result tells the model whether it hears the sound: only if the server's list has `audio` among the model's
   input modalities. Lamina's models see the frames alone.
 - This computer's shared folders (not the administrative `C$` ones) and mapped drives come from Windows PowerShell

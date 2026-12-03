@@ -11,8 +11,10 @@ import {
   describeFrames,
   describeVideo,
   frameTimes,
+  healthUrl,
   inMediaPath,
   inputModalities,
+  isLaminaHealth,
   isLocalHost,
   isSharePath,
   isVideoApi,
@@ -159,6 +161,24 @@ describe("the APIs", () => {
   it("finds the model list", () => {
     assert.equal(modelsUrl("http://127.0.0.1:8082/v1/", "openai-completions"), "http://127.0.0.1:8082/v1/models");
     assert.equal(modelsUrl("http://127.0.0.1:8082", "anthropic-messages"), "http://127.0.0.1:8082/v1/models");
+  });
+
+  it("finds the server's health at its root", () => {
+    assert.equal(healthUrl("http://127.0.0.1:8082/v1/", "openai-completions"), "http://127.0.0.1:8082/health");
+    assert.equal(healthUrl("http://127.0.0.1:8082/v1", "openai-completions"), "http://127.0.0.1:8082/health");
+    assert.equal(healthUrl("http://host/lamina/v1", "openai-completions"), "http://host/lamina/health");
+    assert.equal(healthUrl("http://127.0.0.1:8082", "anthropic-messages"), "http://127.0.0.1:8082/health");
+  });
+});
+
+describe("isLaminaHealth", () => {
+  it("knows Lamina by its health, and no other server", () => {
+    assert.equal(isLaminaHealth({ status: "ok", images: true, videos: true, service: "lamina" }), true);
+    assert.equal(isLaminaHealth({ status: "ok" }), false);   // mainline llama.cpp
+    assert.equal(isLaminaHealth({ service: "Lamina" }), false);
+    assert.equal(isLaminaHealth(""), false);   // vLLM: an empty 200
+    assert.equal(isLaminaHealth(null), false);
+    assert.equal(isLaminaHealth([{ service: "lamina" }]), false);
   });
 });
 

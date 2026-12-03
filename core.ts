@@ -57,6 +57,23 @@ export function mediaUrl(baseUrl: string, api: VideoApi): string {
   return api === "anthropic-messages" ? `${base}/v1/media` : `${base}/media`;
 }
 
+/** A server's health (GET /health), at its root: a Chat Completions base URL without its /v1. */
+export function healthUrl(baseUrl: string, api: VideoApi): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${api === "anthropic-messages" ? base : base.replace(/\/v1$/, "")}/health`;
+}
+
+/**
+ * Whether a server's health (GET /health) is Lamina's: `"service": "lamina"`. The videos this extension sends are in
+ * Lamina's terms: a `file://` URL of any file the server's `meta.media_path` allows, a share's path, an upload's
+ * reference, the parts' `video_start` and `video_end`, Anthropic's `video` block. Another server that lists video
+ * reads them otherwise or not at all (mainline llama.cpp: a `file://` URL only with its `--media-path`, as a path in
+ * that folder, and no uploads), so its models get frames.
+ */
+export function isLaminaHealth(health: unknown): boolean {
+  return (health as Json | null)?.service === "lamina";
+}
+
 /** The files a server was sent, by its upload URL and the file (path, size and time): the server's id for each. */
 export type Uploads = Map<string, string>;
 
