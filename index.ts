@@ -202,7 +202,11 @@ async function framePictures(d: VideoDetails, times: number[], signal: AbortSign
   return jpegs.map((b) => ({ type: "image" as const, data: b.toString("base64"), mimeType: "image/jpeg" }));
 }
 
-function isWatched(m: unknown): m is { toolCallId: string; content: unknown[]; details: VideoDetails } {
+/** A watch_video result that shows the video: its call's id, its content (a note can be added) and its details. */
+type Watched = { toolCallId: string; content: unknown[]; details: VideoDetails };
+
+/** (generic, so that a list of pi's messages narrows to its watched results) */
+function isWatched<T>(m: T): m is T & Watched {
   const r = m as { role?: string; toolName?: string; isError?: boolean; details?: VideoDetails };
   // (a result of pictures holds its frames itself)
   return r.role === "toolResult" && r.toolName === TOOL && !r.isError && typeof r.details?.path === "string" &&

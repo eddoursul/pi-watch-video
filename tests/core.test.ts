@@ -243,7 +243,7 @@ describe("network shares", () => {
 
 describe("probeFacts", () => {
   it("reads the first video stream that is not a cover picture", () => {
-    const probe = {
+    const probe: { streams: Record<string, unknown>[]; format: Record<string, unknown> } = {
       streams: [
         { codec_type: "audio" },
         { codec_type: "video", width: 300, height: 300, disposition: { attached_pic: 1 } },
