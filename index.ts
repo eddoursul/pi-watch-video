@@ -9,7 +9,8 @@
  * message, or a `video` block in the user message of the tool results, with a `file://` URL. The server reads the
  * file itself, nothing is encoded or sent but the path: the file's own for a server on this computer, a network
  * share's for one elsewhere (the path itself, or through this computer's shared folder or mapped drive that holds
- * it). A video that cannot be shown gets a note in its result instead.
+ * it). A server elsewhere that cannot reach the file gets it uploaded once (Lamina's POST /v1/media), then its
+ * reference every request. A video that cannot be shown gets a note in its result instead.
  */
 
 import { execFile } from "node:child_process";
@@ -28,6 +29,7 @@ import {
   inputModalities,
   isLocalHost,
   isVideoApi,
+  mediaUrl,
   modelsUrl,
   PROBE_ENTRIES,
   probeFacts,
@@ -35,6 +37,8 @@ import {
   type Share,
   sharedPath,
   sharesOf,
+  type Uploads,
+  uploadedUrl,
   type VideoApi,
   type VideoDetails,
   type VideoFacts,
@@ -53,16 +57,21 @@ type Model = NonNullable<ExtensionContext["model"]>;
 /** Each server's answer for a model: its input modalities, or why they are not known (not kept: asked again). */
 const modalities = new Map<string, Promise<string[] | string>>();
 
-async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<string[] | string> {
-  const url = modelsUrl(model.baseUrl, api);
+/** The headers the model's own requests carry: its API key as the API's client sends it (Lamina takes either). */
+async function authHeaders(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<Record<string, string>> {
   const headers: Record<string, string> = {};
   const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
   if (auth.ok) {
-    // the key as the API's client sends it (Lamina takes either)
     if (auth.apiKey && api === "anthropic-messages") headers["x-api-key"] = auth.apiKey;
     else if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
     for (const [k, v] of Object.entries(auth.headers ?? {})) if (typeof v === "string") headers[k] = v;
   }
+  return headers;
+}
+
+async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<string[] | string> {
+  const url = modelsUrl(model.baseUrl, api);
+  const headers = await authHeaders(ctx, model, api);
   try {
     const r = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
     if (!r.ok) return `its server's model list (${url}) answered ${r.status}`;
@@ -119,23 +128,40 @@ function localShares(): Promise<Share[]> {
   return shares;
 }
 
-/** The URL the model's server reads a file by: its path on this computer's server, else its network path's. */
-async function serverUrl(path: string, local: boolean): Promise<string | undefined> {
-  if (local) return pathToFileURL(path).href;
-  const unc = process.platform === "win32" ? sharedPath(path, await localShares()) : undefined;
-  return unc && pathToFileURL(unc).href;
+/** The files uploaded to the models' servers this session. */
+const uploads: Uploads = new Map();
+
+/** The URL the model's server reads a file by: its path on this computer's server, else its network path's, else
+ *  an upload to the server (sent once); or why there is none. */
+async function serverUrl(
+  ctx: ExtensionContext,
+  input: { api: VideoApi; local: boolean },
+  file: Pick<VideoDetails, "path" | "size" | "mtimeMs">,
+  signal?: AbortSignal,
+): Promise<{ url: string } | string> {
+  if (input.local) return { url: pathToFileURL(file.path).href };
+  const unc = process.platform === "win32" ? sharedPath(file.path, await localShares()) : undefined;
+  if (unc) return { url: pathToFileURL(unc).href };
+  const model = ctx.model;
+  if (!model) return "no model is selected";
+  const url = mediaUrl(model.baseUrl, input.api);
+  const up = await uploadedUrl(url, file, await authHeaders(ctx, model, input.api), uploads, signal);
+  return typeof up === "string" ? `the model's server is on another computer, the file on no network share, and ${up}` : up;
 }
 
 /** The URL a watched video is attached by now, or why it is not shown. */
-async function videoUrl(d: VideoDetails, local: boolean): Promise<{ url: string } | string> {
+async function videoUrl(
+  ctx: ExtensionContext,
+  d: VideoDetails,
+  input: { api: VideoApi; local: boolean },
+): Promise<{ url: string } | string> {
   try {
     const s = await stat(d.path);
     if (s.size !== d.size || s.mtimeMs !== d.mtimeMs) return "the file changed after it was watched (watch it again)";
   } catch {
     return "the file is no longer there";
   }
-  const url = await serverUrl(d.path, local);
-  return url ? { url } : "the model's server is on another computer, and the file is on no network share";
+  return serverUrl(ctx, input, d);
 }
 
 function resolvePath(input: string, cwd: string): string {
@@ -249,12 +275,8 @@ export default function watchVideo(pi: ExtensionAPI) {
       if (length !== undefined && start !== undefined && start >= length)
         throw new Error(`The video is ${clock(length)} long: its part cannot start at ${clock(start)}`);
       const input = await videoInput(ctx, true);
-      const why =
-        typeof input === "string"
-          ? "the model takes no video"
-          : (await serverUrl(path, input.local))
-            ? undefined
-            : "the model's server is on another computer and the file on no network share";
+      const shown = typeof input === "string" ? undefined : await serverUrl(ctx, input, details, signal);
+      const why = typeof input === "string" ? "the model takes no video" : typeof shown === "string" ? shown : undefined;
       if (why === undefined && typeof input !== "string")
         return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };
       // a model that reads pictures: frames of it as pictures
@@ -278,7 +300,7 @@ export default function watchVideo(pi: ExtensionAPI) {
     const videos = new Map<string, VideoPart>();
     let noted = false;
     for (const m of watched) {
-      const shown = typeof input === "string" ? input : await videoUrl(m.details, input.local);
+      const shown = typeof input === "string" ? input : await videoUrl(ctx, m.details, input);
       if (typeof shown === "string") {
         m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
         noted = true;

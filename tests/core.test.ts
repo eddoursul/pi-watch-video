@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
 import {
   attachVideos,
   clock,
@@ -10,10 +15,13 @@ import {
   isLocalHost,
   isSharePath,
   isVideoApi,
+  mediaUrl,
   modelsUrl,
   probeFacts,
   sharedPath,
   sharesOf,
+  type Uploads,
+  uploadedUrl,
   type VideoPart,
 } from "../core.ts";
 
@@ -325,5 +333,70 @@ describe("frames as pictures", () => {
     );
     assert.equal(clock(59.4), "0:59");
     assert.equal(clock(3600), "1:00:00");
+  });
+});
+
+describe("uploads", () => {
+  // a server that keeps uploads as Lamina does: POST <url> answers an id, GET <url>/<id> whether it still has it
+  const kept = new Map<string, number>();
+  const seen: string[] = [];
+  let url = "";
+  let dir = "";
+  const server = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
+    if (req.method === "POST" && req.url === "/v1/media") {
+      let n = 0;
+      req.on("data", (b: Buffer) => (n += b.length));
+      req.on("end", () => {
+        const id = `id${kept.size}`;
+        kept.set(id, n);
+        res.end(JSON.stringify({ id, object: "media", url: `lamina-media:${id}`, bytes: n }));
+      });
+      return;
+    }
+    const id = req.url?.match(/^\/v1\/media\/(\w+)$/)?.[1];
+    res.statusCode = id && kept.has(id) ? 200 : 404;
+    res.end(JSON.stringify(res.statusCode === 200 ? { id } : { error: { message: "not here" } }));
+  });
+  before(async () => {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/media`;
+    dir = mkdtempSync(join(tmpdir(), "pwv-"));
+  });
+  after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("names the media URL of either API", () => {
+    assert.equal(mediaUrl("http://h:8082/v1/", "openai-completions"), "http://h:8082/v1/media");
+    assert.equal(mediaUrl("http://h:8082", "anthropic-messages"), "http://h:8082/v1/media");
+  });
+
+  it("sends a file once, checks it before naming it again, and sends it again where the server lost it", async () => {
+    const path = join(dir, "v.mkv");
+    writeFileSync(path, Buffer.alloc(1000, 7));
+    const file = { path, size: 1000, mtimeMs: 5 };
+    const uploads: Uploads = new Map();
+    const auth = { Authorization: "Bearer k" };
+    assert.deepEqual(await uploadedUrl(url, file, auth, uploads), { url: "lamina-media:id0" });
+    assert.equal(kept.get("id0"), 1000);
+    assert.deepEqual(await uploadedUrl(url, file, auth, uploads), { url: "lamina-media:id0" });
+    assert.deepEqual(seen, ["POST /v1/media Bearer k", "GET /v1/media/id0 Bearer k"]);
+    kept.clear();   // the server restarted
+    assert.deepEqual(await uploadedUrl(url, file, auth, uploads), { url: "lamina-media:id0" });
+    assert.deepEqual(seen.slice(2), ["GET /v1/media/id0 Bearer k", "POST /v1/media Bearer k"]);
+    // the same path changed: another upload
+    assert.deepEqual(await uploadedUrl(url, { ...file, mtimeMs: 6 }, auth, uploads), { url: "lamina-media:id1" });
+  });
+
+  it("says why where the server takes no uploads", async () => {
+    const path = join(dir, "w.mkv");
+    writeFileSync(path, "x");
+    const why = await uploadedUrl(url.replace("/media", "/nothing"), { path, size: 1, mtimeMs: 1 }, {}, new Map());
+    assert.equal(typeof why, "string");
+    assert.match(why as string, /was answered 404: not here$/);
+    const gone = await uploadedUrl(url, { path: join(dir, "none.mkv"), size: 1, mtimeMs: 1 }, {}, new Map());
+    assert.match(gone as string, /failed: /);
   });
 });

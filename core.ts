@@ -3,6 +3,7 @@
  * tool result's text.
  */
 
+import { openAsBlob } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 
 /** A watched video, as its tool result's details keep it. */
@@ -47,6 +48,55 @@ export function isVideoApi(api: string): api is VideoApi {
 export function modelsUrl(baseUrl: string, api: VideoApi): string {
   const base = baseUrl.replace(/\/+$/, "");
   return api === "anthropic-messages" ? `${base}/v1/models` : `${base}/models`;
+}
+
+/** A Lamina server's uploads (POST /v1/media): its base URL as {@link modelsUrl} takes it. */
+export function mediaUrl(baseUrl: string, api: VideoApi): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return api === "anthropic-messages" ? `${base}/v1/media` : `${base}/media`;
+}
+
+/** The files a server was sent, by its upload URL and the file (path, size and time): the server's id for each. */
+export type Uploads = Map<string, string>;
+
+/**
+ * The file sent once to a server that keeps uploads (Lamina: POST /v1/media, the bytes as the body), named after
+ * that by the reference it answers (`lamina-media:<id>`); a file sent before is checked there first (GET
+ * /v1/media/<id>) and sent again where the server no longer has it (restarted, or its room taken by later uploads).
+ * Its URL, or why there is none (a server that takes no uploads, a file over its request limit).
+ */
+export async function uploadedUrl(
+  url: string,
+  file: Pick<VideoDetails, "path" | "size" | "mtimeMs">,
+  headers: Record<string, string>,
+  uploads: Uploads,
+  signal?: AbortSignal,
+): Promise<{ url: string } | string> {
+  const key = [url, file.path, file.size, file.mtimeMs].join("\n");
+  const known = uploads.get(key);
+  try {
+    if (known !== undefined) {
+      const r = await fetch(`${url}/${known}`, { headers, signal: AbortSignal.timeout(10_000) });
+      if (r.ok) return { url: `lamina-media:${known}` };
+      uploads.delete(key);
+    }
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/octet-stream" },
+      body: await openAsBlob(file.path),
+      signal,
+    });
+    if (!r.ok) {
+      const why = ((await r.json().catch(() => undefined)) as { error?: { message?: string } } | undefined)?.error;
+      return `its upload to ${url} was answered ${r.status}${why?.message ? `: ${why.message}` : ""}`;
+    }
+    const j = (await r.json()) as { id?: unknown; url?: unknown };
+    if (typeof j.id !== "string" || typeof j.url !== "string") return `${url} did not answer an upload's reference`;
+    uploads.set(key, j.id);
+    return { url: j.url };
+  } catch (e) {
+    return `its upload to ${url} failed: ${(e as Error).message}`;
+  }
 }
 
 type Json = Record<string, unknown>;

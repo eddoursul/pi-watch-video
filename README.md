@@ -8,7 +8,8 @@ pi's messages carry text and pictures only, and its `read` tool reads a video as
 as the server takes it: a `video_url` part in a Chat Completions request, a `video` block in an Anthropic Messages
 one. Either holds a `file://` URL in place of the file's bytes: the server reads the file itself, from this
 computer's disk or a network share, so a video of any size costs a path in each request, and the session keeps
-only the path.
+only the path. A Lamina server on another computer that cannot reach the file gets it uploaded once and is sent its
+reference after that.
 
 ## Install
 
@@ -50,6 +51,10 @@ fails, and the model sees why.
   shared folder or mapped drive that holds the file (`E:\Films\talk.mp4` in a folder shared as `Films` is
   `\\this-pc\Films\talk.mp4`). The share must let the server's account read it. Lamina reads shares on Windows; on
   Linux it refuses a share's path (a share mounted there has a local path, which this extension does not know).
+  Where no share holds it, the file is uploaded to the server once (Lamina's `POST /v1/media`, up to its request
+  limit, 256 MiB by default) and named by the reference the server answers (`lamina-media:<id>`) in each request
+  after that; before each request the extension checks the server still has it (`GET /v1/media/<id>`) and uploads
+  it again where it does not (the server restarted, or later uploads took its room).
 - The server's model list gives the model `video` among its `architecture.input_modalities` (or
   `input_modalities`). The list is `GET <baseUrl>/models`, or `<baseUrl>/v1/models` for Anthropic Messages, whose
   base URL has no `/v1`. pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina
@@ -89,14 +94,16 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
   - Anthropic Messages: after the `tool_result` blocks of their user message,
     `{"type": "video", "source": {"type": "url", "url": "file:///..."}}`.
 
+  An uploaded video's URL is its reference, `lamina-media:<id>`, in place of the `file://` one.
+
   A part adds `"video_start"` and `"video_end"` (seconds, the keys of Qwen's `qwen-vl-utils`) beside the part's
   `"type"`. Lamina reads the two shapes alike: the tool results, then a user message with the video. Every request
   carries every video still in the conversation, the same each time, so the server's prompt cache holds.
 - Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, from the stream's own start
   time, as JPEG; they are the tool result's own pictures, which the requests carry as they are.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
-  model is another one, the file is gone or has changed since it was watched, or the server is on another computer
-  and no share holds the file.
+  model is another one, the file is gone or has changed since it was watched, or the server is on another computer,
+  no share holds the file and it cannot be uploaded there (a server that takes no uploads, a file over its limit).
 - The result tells the model whether it hears the sound: only if the server's list has `audio` among the model's
   input modalities. Lamina's models see the frames alone.
 - This computer's shared folders (not the administrative `C$` ones) and mapped drives come from Windows PowerShell
