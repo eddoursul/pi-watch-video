@@ -5,6 +5,7 @@
 
 import { openAsBlob } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
+import { posix, win32 } from "node:path";
 
 /** A watched video, as its tool result's details keep it. */
 export interface VideoDetails {
@@ -255,6 +256,21 @@ function modalitiesOf(entry: Json): string[] | undefined {
   return Array.isArray(list) && list.every((m) => typeof m === "string") ? list : undefined;
 }
 
+/** A model's entry in its server's model list: the one that names it, else the list's one chat model (Lamina's,
+ *  which serves its model under any name). */
+function modelEntry(list: unknown, modelId: string): Json | undefined {
+  const data = (list as Json | null)?.data;
+  if (!Array.isArray(data)) return undefined;
+  const entries = data.filter((e): e is Json => typeof e === "object" && e !== null);
+  const named = entries.find((e) => e.id === modelId);
+  if (named) return named;
+  const chat = entries.filter((e) => {
+    const out = (e.architecture as Json | undefined)?.output_modalities;
+    return e.alias_of === undefined && (!Array.isArray(out) || out.includes("text"));
+  });
+  return chat.length === 1 ? chat[0] : undefined;
+}
+
 /**
  * A model's input modalities by its server's model list (`GET <baseUrl>/models`): its entry's
  * `architecture.input_modalities` (Lamina's and OpenRouter's lists) or `input_modalities`. A list that does not name
@@ -262,16 +278,33 @@ function modalitiesOf(entry: Json): string[] | undefined {
  * the list does not say.
  */
 export function inputModalities(list: unknown, modelId: string): string[] | undefined {
-  const data = (list as Json | null)?.data;
-  if (!Array.isArray(data)) return undefined;
-  const entries = data.filter((e): e is Json => typeof e === "object" && e !== null);
-  const named = entries.find((e) => e.id === modelId);
-  if (named) return modalitiesOf(named);
-  const chat = entries.filter((e) => {
-    const out = (e.architecture as Json | undefined)?.output_modalities;
-    return e.alias_of === undefined && (!Array.isArray(out) || out.includes("text"));
-  });
-  return chat.length === 1 ? modalitiesOf(chat[0]) : undefined;
+  const entry = modelEntry(list, modelId);
+  return entry && modalitiesOf(entry);
+}
+
+/**
+ * The folder whose files alone the model's server reads (Lamina's `--media-path`: its entry's `meta.media_path`; "":
+ * none, a server listening beyond its computer without one). Undefined where the list names none: the server reads
+ * any file it is named.
+ */
+export function mediaPathOf(list: unknown, modelId: string): string | undefined {
+  const p = (modelEntry(list, modelId)?.meta as Json | undefined)?.media_path;
+  return typeof p === "string" ? p : undefined;
+}
+
+/**
+ * Whether the server reads `path` under its media folder: any path where the folder is "/" (or "\\"), else a path in
+ * the folder or below it, by the paths' text with ".." resolved (as the server compares them), without case on
+ * Windows.
+ */
+export function inMediaPath(path: string, mediaPath: string, windows: boolean): boolean {
+  if (mediaPath === "/" || mediaPath === "\\") return true;
+  const p = windows ? win32 : posix;
+  const fold = (s: string) => (windows ? s.toLowerCase() : s);
+  const dir = fold(p.normalize(mediaPath)), file = fold(p.normalize(path));
+  if (!p.isAbsolute(file) || !p.isAbsolute(dir)) return false;
+  const rel = p.relative(dir, file);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }
 
 /** ffprobe's entries for a file whose facts {@link probeFacts} reads (`-show_entries`, with `-of json`). */

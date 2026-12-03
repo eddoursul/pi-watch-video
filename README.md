@@ -51,10 +51,13 @@ fails, and the model sees why.
   shared folder or mapped drive that holds the file (`E:\Films\talk.mp4` in a folder shared as `Films` is
   `\\this-pc\Films\talk.mp4`). The share must let the server's account read it. Lamina reads shares on Windows; on
   Linux it refuses a share's path (a share mounted there has a local path, which this extension does not know).
-  Where no share holds it, the file is uploaded to the server once (Lamina's `POST /v1/media`, up to its request
-  limit, 256 MiB by default) and named by the reference the server answers (`lamina-media:<id>`) in each request
-  after that; before each request the extension checks the server still has it (`GET /v1/media/<id>`) and uploads
-  it again where it does not (the server restarted, or later uploads took its room).
+  Lamina reads a path only where its `--media-path` holds it, when it names a folder (its model list gives it as the
+  model's `meta.media_path`); without one, any file while it listens on its computer alone, none when it listens
+  beyond it. Where no share holds the file, or the server does not read its path, the file is uploaded to the
+  server once (Lamina's `POST /v1/media`, up to its request limit, 256 MiB by default) and named by the reference the
+  server answers (`lamina-media:<id>`) in each request after that; before each request the extension checks the
+  server still has it (`GET /v1/media/<id>`) and uploads it again where it does not (the server restarted, or later
+  uploads took its room).
 - The server's model list gives the model `video` among its `architecture.input_modalities` (or
   `input_modalities`). The list is `GET <baseUrl>/models`, or `<baseUrl>/v1/models` for Anthropic Messages, whose
   base URL has no `/v1`. pi's `models.json` cannot say it: a model's `input` takes only `text` and `image`. Lamina

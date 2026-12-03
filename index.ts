@@ -26,9 +26,11 @@ import {
   describeFrames,
   describeVideo,
   frameTimes,
+  inMediaPath,
   inputModalities,
   isLocalHost,
   isVideoApi,
+  mediaPathOf,
   mediaUrl,
   modelsUrl,
   PROBE_ENTRIES,
@@ -54,8 +56,9 @@ const VIDEO_EXTENSIONS = new Set(
 
 type Model = NonNullable<ExtensionContext["model"]>;
 
-/** Each server's answer for a model: its input modalities, or why they are not known (not kept: asked again). */
-const modalities = new Map<string, Promise<string[] | string>>();
+/** Each server's answer for a model: its input modalities and media folder, or why they are not known (not kept: asked
+ *  again). */
+const modalities = new Map<string, Promise<ServerFacts | string>>();
 
 /** The headers the model's own requests carry: its API key as the API's client sends it (Lamina takes either). */
 async function authHeaders(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<Record<string, string>> {
@@ -69,13 +72,23 @@ async function authHeaders(ctx: ExtensionContext, model: Model, api: VideoApi): 
   return headers;
 }
 
-async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<string[] | string> {
+/** What the model's server's model list says of it: its input modalities, and the folder whose files alone the
+ *  server reads (undefined: any file; "": none). */
+interface ServerFacts {
+  modalities: string[];
+  mediaPath?: string;
+}
+
+async function readModalities(ctx: ExtensionContext, model: Model, api: VideoApi): Promise<ServerFacts | string> {
   const url = modelsUrl(model.baseUrl, api);
   const headers = await authHeaders(ctx, model, api);
   try {
     const r = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
     if (!r.ok) return `its server's model list (${url}) answered ${r.status}`;
-    return inputModalities(await r.json(), model.id) ?? `its server's model list (${url}) does not say what it takes`;
+    const list = await r.json();
+    const modalities = inputModalities(list, model.id);
+    if (!modalities) return `its server's model list (${url}) does not say what it takes`;
+    return { modalities, mediaPath: mediaPathOf(list, model.id) };
   } catch (e) {
     return `its server's model list (${url}) could not be read: ${(e as Error).message}`;
   }
@@ -93,21 +106,30 @@ function modelModalities(ctx: ExtensionContext, model: Model, api: VideoApi, fre
   return asked;
 }
 
-/** The current model's API, whether its server is on this computer and whether it hears a video's sound, or why it
- *  cannot be shown one. */
+/** The current model's API, whether its server is on this computer, whether it hears a video's sound and the folder
+ *  whose files alone it reads (undefined: any file; "": none). */
+interface VideoInput {
+  api: VideoApi;
+  local: boolean;
+  sound: boolean;
+  mediaPath?: string;
+}
+
+/** The current model's {@link VideoInput}, or why it cannot be shown a video. */
 async function videoInput(
   ctx: ExtensionContext,
   fresh: boolean,
-): Promise<{ api: VideoApi; local: boolean; sound: boolean } | string> {
+): Promise<VideoInput | string> {
   const model = ctx.model;
   if (!model) return "no model is selected";
   const api = model.api;
   if (!isVideoApi(api))
     return `${model.id} is served through pi's ${api} API (videos go to openai-completions and anthropic-messages)`;
-  const m = await modelModalities(ctx, model, api, fresh);
-  if (typeof m === "string") return `${model.id}: ${m}`;
+  const facts = await modelModalities(ctx, model, api, fresh);
+  if (typeof facts === "string") return `${model.id}: ${facts}`;
+  const m = facts.modalities;
   if (!m.includes("video")) return `${model.id} does not take video (its server lists ${m.join(", ")})`;
-  return { api, local: isLocalHost(model.baseUrl), sound: m.includes("audio") };
+  return { api, local: isLocalHost(model.baseUrl), sound: m.includes("audio"), mediaPath: facts.mediaPath };
 }
 
 /** This computer's shared folders and mapped drives (Windows), asked once a session: none where asking fails. */
@@ -131,29 +153,36 @@ function localShares(): Promise<Share[]> {
 /** The files uploaded to the models' servers this session. */
 const uploads: Uploads = new Map();
 
-/** The URL the model's server reads a file by: its path on this computer's server, else its network path's, else
- *  an upload to the server (sent once); or why there is none. */
+/** The URL the model's server reads a file by: its path on this computer's server, else its network path's (each
+ *  where the server's media folder, if it names one, holds it), else an upload to the server (sent once); or why
+ *  there is none. */
 async function serverUrl(
   ctx: ExtensionContext,
-  input: { api: VideoApi; local: boolean },
+  input: Pick<VideoInput, "api" | "local" | "mediaPath">,
   file: Pick<VideoDetails, "path" | "size" | "mtimeMs">,
   signal?: AbortSignal,
 ): Promise<{ url: string } | string> {
-  if (input.local) return { url: pathToFileURL(file.path).href };
-  const unc = process.platform === "win32" ? sharedPath(file.path, await localShares()) : undefined;
-  if (unc) return { url: pathToFileURL(unc).href };
+  const windows = process.platform === "win32";
+  const reads = (path: string) => input.mediaPath === undefined || inMediaPath(path, input.mediaPath, windows);
+  if (input.local && reads(file.path)) return { url: pathToFileURL(file.path).href };
+  const unc = windows ? sharedPath(file.path, await localShares()) : undefined;
+  if (unc && reads(unc)) return { url: pathToFileURL(unc).href };
   const model = ctx.model;
   if (!model) return "no model is selected";
   const url = mediaUrl(model.baseUrl, input.api);
   const up = await uploadedUrl(url, file, await authHeaders(ctx, model, input.api), uploads, signal);
-  return typeof up === "string" ? `the model's server is on another computer, the file on no network share, and ${up}` : up;
+  if (typeof up !== "string") return up;
+  if (!input.local && !unc) return `the model's server is on another computer, the file on no network share, and ${up}`;
+  return input.mediaPath
+    ? `the model's server reads the files in ${input.mediaPath} alone, and ${up}`
+    : `the model's server reads no file it is named (it listens beyond its computer), and ${up}`;
 }
 
 /** The URL a watched video is attached by now, or why it is not shown. */
 async function videoUrl(
   ctx: ExtensionContext,
   d: VideoDetails,
-  input: { api: VideoApi; local: boolean },
+  input: VideoInput,
 ): Promise<{ url: string } | string> {
   try {
     const s = await stat(d.path);

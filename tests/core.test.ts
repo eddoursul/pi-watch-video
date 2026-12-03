@@ -11,10 +11,12 @@ import {
   describeFrames,
   describeVideo,
   frameTimes,
+  inMediaPath,
   inputModalities,
   isLocalHost,
   isSharePath,
   isVideoApi,
+  mediaPathOf,
   mediaUrl,
   modelsUrl,
   probeFacts,
@@ -187,6 +189,49 @@ describe("inputModalities", () => {
     assert.equal(inputModalities({ data: [{ id: "m", input_modalities: "video" }] }, "m"), undefined);
     assert.equal(inputModalities({ error: "no" }, "m"), undefined);
     assert.equal(inputModalities(null, "m"), undefined);
+  });
+});
+
+describe("mediaPathOf", () => {
+  it("reads the model's meta.media_path, none where the list names none", () => {
+    const list = (meta: unknown) => ({ data: [{ id: "m", meta, architecture: { input_modalities: ["text"] } }] });
+    assert.equal(mediaPathOf(list({ n_ctx: 8, media_path: "/srv/media" }), "m"), "/srv/media");
+    assert.equal(mediaPathOf(list({ n_ctx: 8, media_path: "/srv/media" }), "another-name"), "/srv/media");
+    assert.equal(mediaPathOf(list({ n_ctx: 8 }), "m"), undefined);
+    assert.equal(mediaPathOf(list({ media_path: "" }), "m"), "");   // (a server that reads no file it is named)
+    assert.equal(mediaPathOf(list(undefined), "m"), undefined);
+    assert.equal(mediaPathOf(null, "m"), undefined);
+  });
+});
+
+describe("inMediaPath", () => {
+  it("takes any path for /", () => {
+    assert.ok(inMediaPath("/etc/x.mkv", "/", false));
+    assert.ok(inMediaPath("E:\\Films\\x.mkv", "/", true));
+    assert.ok(inMediaPath("\\\\nas\\v\\x.mkv", "\\", true));
+  });
+
+  it("takes a folder's files and its subfolders' alone", () => {
+    assert.ok(inMediaPath("/srv/media/x.mkv", "/srv/media", false));
+    assert.ok(inMediaPath("/srv/media/a/b/x.mkv", "/srv/media/", false));
+    assert.ok(inMediaPath("/srv/media/..x.mkv", "/srv/media", false));
+    assert.ok(inMediaPath("/srv/media/a/../x.mkv", "/srv/media", false));
+    assert.ok(!inMediaPath("/srv/media/../x.mkv", "/srv/media", false));
+    assert.ok(!inMediaPath("/srv/media2/x.mkv", "/srv/media", false));
+    assert.ok(!inMediaPath("/srv/Media/x.mkv", "/srv/media", false));
+    assert.ok(!inMediaPath("/srv/media", "/srv/media", false));
+    assert.ok(!inMediaPath("x.mkv", "/srv/media", false));
+    assert.ok(!inMediaPath("/srv/media/x.mkv", "", false));   // none
+    assert.ok(!inMediaPath("E:\\x.mkv", "", true));
+  });
+
+  it("compares without case on Windows, drives and shares as they are", () => {
+    assert.ok(inMediaPath("e:\\films\\Short\\x.mkv", "E:\\Films", true));
+    assert.ok(inMediaPath("E:/Films/x.mkv", "E:\\Films\\", true));
+    assert.ok(inMediaPath("D:\\x.mkv", "D:\\", true));
+    assert.ok(!inMediaPath("D:\\Films\\x.mkv", "E:\\Films", true));
+    assert.ok(inMediaPath("\\\\nas\\video\\x.mkv", "\\\\NAS\\Video", true));
+    assert.ok(!inMediaPath("\\\\nas\\other\\x.mkv", "\\\\nas\\video", true));
   });
 });
 
