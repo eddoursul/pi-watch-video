@@ -284,11 +284,15 @@ describe("probeFacts", () => {
     };
     const facts = probeFacts(ts) as { offset: number };
     assert.ok(Math.abs(facts.offset - 0.023222) < 1e-9, String(facts.offset));
+    assert.equal((probeFacts(ts) as { clock: number }).clock, 1001.4, "a TS file's frames are cut by its timestamps");
     ts.streams[0].start_time = "N/A";
     assert.equal((probeFacts(ts) as { offset?: number }).offset, undefined);
+    assert.equal((probeFacts(ts) as { clock?: number }).clock, undefined);
     ts.format.start_time = "N/A";   // (no file start: the stream's own)
     ts.streams[0].start_time = "0.080000";
     assert.equal((probeFacts(ts) as { offset?: number }).offset, 0.08);
+    ts.format.format_name = "mov,mp4,m4a,3gp,3g2,mj2";   // (sought to the frame: no clock)
+    assert.equal((probeFacts(ts) as { clock?: number }).clock, undefined);
   });
 
   it("names a file without video", () => {

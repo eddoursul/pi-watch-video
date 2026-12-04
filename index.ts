@@ -34,6 +34,7 @@ import {
   modelsUrl,
   PROBE_ENTRIES,
   probeFacts,
+  SEEK_BACK_S,
   SHARES_SCRIPT,
   type Share,
   sharedPath,
@@ -177,7 +178,8 @@ async function serverUrl(
   });
 }
 
-/** The URL a watched video is attached by now, or why it is not shown; `signal`: the turn's (an upload ends with it). */
+/** The URL a watched video is attached by now, or why it is not shown; `signal`: the turn's (an upload ends with
+ *  it). */
 async function videoUrl(
   ctx: ExtensionContext,
   d: VideoDetails,
@@ -228,11 +230,20 @@ function probe(path: string, signal: AbortSignal | undefined): Promise<VideoFact
   });
 }
 
-/** A frame at `at` seconds from the file's start (ffmpeg's -ss) as a JPEG, its pixels square, at most 768 pixels a
- *  side. */
-function frameJpeg(path: string, at: number, signal: AbortSignal | undefined): Promise<Buffer> {
-  const scale = "scale=iw*sar:ih,setsar=1,scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease";
-  const args = ["-nostdin", "-v", "error", "-ss", at.toFixed(3), "-i", path, "-map", "0:V:0", "-frames:v", "1"];
+/** The video's frame at `t` seconds from its first as a JPEG, its pixels square, at most 768 pixels a side: sought
+ *  from the file's start (ffmpeg's -ss) with the stream's offset; a TS or PS file's (`d.clock`) SEEK_BACK_S earlier,
+ *  its timestamps kept as the file gives them, the frames before `t` dropped by them. */
+function frameJpeg(d: VideoDetails, t: number, signal: AbortSignal | undefined): Promise<Buffer> {
+  const at = (d.offset ?? 0) + t;
+  let scale = "scale=iw*sar:ih,setsar=1,scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease";
+  const args = ["-nostdin", "-v", "error"];
+  if (d.clock === undefined) args.push("-ss", at.toFixed(3));
+  else {
+    args.push("-copyts");
+    if (at > SEEK_BACK_S) args.push("-ss", (at - SEEK_BACK_S).toFixed(3));
+    scale = `trim=start=${(d.clock + t).toFixed(6)},${scale}`;
+  }
+  args.push("-i", d.path, "-map", "0:V:0", "-frames:v", "1");
   args.push("-vf", scale, "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1");
   const options = { signal, encoding: "buffer" as const, timeout: 60_000, maxBuffer: 16 << 20, windowsHide: true };
   return new Promise((done, fail) => {
@@ -240,7 +251,7 @@ function frameJpeg(path: string, at: number, signal: AbortSignal | undefined): P
       if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") fail(new Error("ffmpeg is not on the PATH"));
       else if (err || stdout.length === 0) {
         const line = String(stderr).trim().split("\n")[0] || err?.message;
-        fail(new Error(`ffmpeg gave no frame at ${clock(at)}${line ? `: ${line}` : ""}`));
+        fail(new Error(`ffmpeg gave no frame at ${clock(t)}${line ? `: ${line}` : ""}`));
       } else done(stdout);
     });
   });
@@ -252,7 +263,7 @@ async function framePictures(d: VideoDetails, times: number[], signal: AbortSign
   let next = 0;
   const run = async () => {
     for (let i = next++; i < times.length; i = next++)
-      jpegs[i] = await frameJpeg(d.path, (d.offset ?? 0) + times[i], signal);
+      jpegs[i] = await frameJpeg(d, times[i], signal);
   };
   await Promise.all(Array.from({ length: Math.min(4, times.length) }, run));
   return jpegs.map((b) => ({ type: "image" as const, data: b.toString("base64"), mimeType: "image/jpeg" }));
@@ -298,7 +309,8 @@ export default function watchVideo(pi: ExtensionAPI) {
       if (!s) throw new Error(`${path} does not exist`);
       if (!s.isFile()) throw new Error(`${path} is not a file`);
       const { start, end } = params;
-      if (end !== undefined && end <= (start ?? 0)) throw new Error("end must be after start (0 where it is not given)");
+      if (end !== undefined && end <= (start ?? 0))
+        throw new Error("end must be after start (0 where it is not given)");
       const details: VideoDetails = { path, size: s.size, mtimeMs: s.mtimeMs, ...(await probe(path, signal)) };
       if (start !== undefined) details.start = start;
       if (end !== undefined) details.end = end;

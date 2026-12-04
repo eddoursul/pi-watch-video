@@ -19,6 +19,10 @@ export interface VideoDetails {
   /** The video stream's first frame's time from the file's start (its start_time less the file's), which a frame's
    *  seek adds: ffmpeg's -ss counts from the file's start_time. */
   offset?: number;
+  /** A TS or PS file's video stream's first timestamp (its start_time): ffmpeg's seek in those lands on the first
+   *  keyframe after its time (their demuxers know no keyframes), so a frame is sought {@link SEEK_BACK_S} earlier and
+   *  cut by the file's own timestamps. */
+  clock?: number;
   /** The part watched, seconds from the start. */
   start?: number;
   end?: number;
@@ -27,7 +31,12 @@ export interface VideoDetails {
 }
 
 /** What ffprobe tells of a video. */
-export type VideoFacts = Pick<VideoDetails, "duration" | "width" | "height" | "offset">;
+export type VideoFacts = Pick<VideoDetails, "duration" | "width" | "height" | "offset" | "clock">;
+
+/** How far before a frame a TS or PS file is sought ({@link VideoDetails.clock}): its seek lands on the first keyframe
+ *  after that, which is before the frame where keyframes come at most this far apart (x264's and NVENC's default
+ *  interval, 250 frames, is 10.4 s at 24 fps, 16.7 s at 15). */
+export const SEEK_BACK_S = 20;
 
 /** A video to attach: its file's path (the label), the URL the server reads it from, the part watched. */
 export interface VideoPart {
@@ -155,8 +164,8 @@ export async function checkedVideo(
     });
     const j = (await r.json().catch(() => undefined)) as Json | undefined;
     if (r.ok) return { ok: true, bytes: typeof j?.bytes === "number" ? j.bytes : undefined };
-    if (r.status === 404)
-      return { ok: false, unreadable: false, why: `${url} answered 404: the server is a Lamina without the video check` };
+    const lacking = `${url} answered 404: the server is a Lamina without the video check`;
+    if (r.status === 404) return { ok: false, unreadable: false, why: lacking };
     const error = j?.error as Json | undefined;
     const why = typeof error?.message === "string" ? error.message : `${url} answered ${r.status}`;
     return { ok: false, unreadable: error?.code === "media_unreadable", why };
@@ -411,6 +420,9 @@ export function probeFacts(probe: unknown): VideoFacts | string {
     facts.height = video.height;
   }
   if (Number.isFinite(offset) && offset !== 0) facts.offset = offset;
+  const clock = Number(video.start_time);
+  const unindexed = format?.format_name === "mpegts" || format?.format_name === "mpeg";
+  if (unindexed && Number.isFinite(clock)) facts.clock = clock;
   return facts;
 }
 

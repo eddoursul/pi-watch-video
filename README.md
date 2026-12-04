@@ -119,8 +119,9 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
   `"type"`. Lamina reads the two shapes alike: the tool results, then a user message with the video. Every request
   carries every video still in the conversation, the same each time, so the server's prompt cache holds.
 - Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, as JPEG, each sought from the
-  file's start time with the video stream's offset from it added (a TS file's clock starts hours in); they are the
-  tool result's own pictures, which the requests carry as they are.
+  file's start time with the video stream's offset from it added (a TS file's clock starts hours in); a TS or
+  MPEG-PS file's 20 s earlier and cut by its own timestamps, since ffmpeg's seek there lands on the next keyframe.
+  They are the tool result's own pictures, which the requests carry as they are.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
   model is another one (or its server is not Lamina), the file is gone or has changed since it was watched, or the
   server reads it by no way (no path or share it reads, and an upload it refuses: a file over its limit).
