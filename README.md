@@ -108,8 +108,9 @@ A Lamina model in `models.json`, through either API (`"reasoning": true` lets pi
   A part adds `"video_start"` and `"video_end"` (seconds, the keys of Qwen's `qwen-vl-utils`) beside the part's
   `"type"`. Lamina reads the two shapes alike: the tool results, then a user message with the video. Every request
   carries every video still in the conversation, the same each time, so the server's prompt cache holds.
-- Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, from the stream's own start
-  time, as JPEG; they are the tool result's own pictures, which the requests carry as they are.
+- Frames as pictures are taken by ffmpeg at the middles of equal pieces of the part, as JPEG, each sought from the
+  file's start time with the video stream's offset from it added (a TS file's clock starts hours in); they are the
+  tool result's own pictures, which the requests carry as they are.
 - A video that cannot be shown now is left out, with a note in its tool result saying why. That happens when the
   model is another one (or its server is not Lamina), the file is gone or has changed since it was watched, or the
   server is on another computer, no share holds the file and it cannot be uploaded there (a file over its limit).

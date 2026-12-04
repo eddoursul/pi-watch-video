@@ -252,7 +252,8 @@ function probe(path: string, signal: AbortSignal | undefined): Promise<VideoFact
   });
 }
 
-/** A frame at `at` seconds of the stream's time as a JPEG, its pixels square, at most 768 pixels a side. */
+/** A frame at `at` seconds from the file's start (ffmpeg's -ss) as a JPEG, its pixels square, at most 768 pixels a
+ *  side. */
 function frameJpeg(path: string, at: number, signal: AbortSignal | undefined): Promise<Buffer> {
   const scale = "scale=iw*sar:ih,setsar=1,scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease";
   const args = ["-nostdin", "-v", "error", "-ss", at.toFixed(3), "-i", path, "-map", "0:V:0", "-frames:v", "1"];

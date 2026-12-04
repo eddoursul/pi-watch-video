@@ -331,6 +331,21 @@ describe("probeFacts", () => {
     assert.deepEqual(probeFacts(probe), { duration: 172.413, width: 1280, height: 720 });
   });
 
+  it("gives the stream's offset from the file's start, which ffmpeg's -ss counts from", () => {
+    // a TS file whose clock starts at 1001.38 s (its audio's), its video 0.023 s later
+    const ts = {
+      streams: [{ codec_type: "video", width: 640, height: 480, start_time: "1001.400000" }],
+      format: { format_name: "mpegts", duration: "20.023222", start_time: "1001.376778" },
+    };
+    const facts = probeFacts(ts) as { offset: number };
+    assert.ok(Math.abs(facts.offset - 0.023222) < 1e-9, String(facts.offset));
+    ts.streams[0].start_time = "N/A";
+    assert.equal((probeFacts(ts) as { offset?: number }).offset, undefined);
+    ts.format.start_time = "N/A";   // (no file start: the stream's own)
+    ts.streams[0].start_time = "0.080000";
+    assert.equal((probeFacts(ts) as { offset?: number }).offset, 0.08);
+  });
+
   it("names a file without video", () => {
     const cover = { streams: [{ codec_type: "audio" }, { codec_type: "video", disposition: { attached_pic: 1 } }] };
     assert.equal(probeFacts(cover), "it has no video stream");
