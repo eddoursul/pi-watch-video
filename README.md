@@ -3,7 +3,7 @@
 Let models in [pi](https://pi.dev) watch local video files. Ask about a video in plain language and the extension
 uses the `watch_video` tool automatically.
 
-With a video-capable [Lamina](https://github.com/eddoursul/Lamina)-compatible model, the model receives the video itself. Other
+With [Lamina](https://github.com/eddoursul/Lamina) 0.5+ and a video-capable model, the model receives the video itself. Other
 vision models receive representative frames instead, so the extension also works with models such as Claude and
 Inkling 2 Mini.
 
