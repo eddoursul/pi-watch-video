@@ -13,7 +13,7 @@ export interface VideoDetails {
   path: string;
   size: number;
   mtimeMs: number;
-  /** Seconds, where ffprobe told. */
+  /** The video stream's seconds (else the file's, its longest stream's), where ffprobe told. */
   duration?: number;
   width?: number;
   height?: number;
@@ -327,7 +327,8 @@ export function inMediaPath(path: string, mediaPath: string, windows: boolean): 
 
 /** ffprobe's entries for a file whose facts {@link probeFacts} reads (`-show_entries`, with `-of json`). */
 export const PROBE_ENTRIES =
-  "format=format_name,duration,start_time:stream=codec_type,width,height,start_time:stream_disposition=attached_pic";
+  "format=format_name,duration,start_time:stream=codec_type,width,height,start_time,duration:" +
+  "stream_disposition=attached_pic";
 
 /** A video's facts by ffprobe's JSON of {@link PROBE_ENTRIES}, or why the file is not a video. */
 export function probeFacts(probe: unknown): VideoFacts | string {
@@ -340,13 +341,14 @@ export function probeFacts(probe: unknown): VideoFacts | string {
     (s) => s.codec_type === "video" && (s.disposition as Json | undefined)?.attached_pic !== 1,
   );
   if (!video) return "it has no video stream";
-  const duration = Number(format?.duration);
+  // the video stream's own length (a Matroska stream gives none): the file's runs on where its audio outlasts it
+  const duration = [video.duration, format?.duration].map(Number).find((d) => Number.isFinite(d) && d > 0);
   // the stream's offset from the file's start_time (the earliest stream's: a TS file's clock, 1.4 s or hours in),
   // which ffmpeg's -ss counts from; none where ffprobe gives the stream's as N/A
   const fileStart = Number(format?.start_time);
   const offset = Number(video.start_time) - (Number.isFinite(fileStart) ? fileStart : 0);
   const facts: VideoFacts = {};
-  if (Number.isFinite(duration) && duration > 0) facts.duration = duration;
+  if (duration !== undefined) facts.duration = duration;
   if (typeof video.width === "number" && typeof video.height === "number") {
     facts.width = video.width;
     facts.height = video.height;

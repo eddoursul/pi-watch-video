@@ -362,6 +362,15 @@ describe("probeFacts", () => {
     assert.deepEqual(probeFacts(mp4), {});
   });
 
+  it("takes the video stream's length, the file's where the stream gives none", () => {
+    // an MP4 whose audio outlasts its video: frames past 10 s are none
+    const mp4 = { streams: [{ codec_type: "video", duration: "10.000000" }, { codec_type: "audio", duration: "20" }],
+      format: { duration: "20.000000" } };
+    assert.equal((probeFacts(mp4) as { duration: number }).duration, 10);
+    mp4.streams[0].duration = "N/A";   // (a Matroska stream's)
+    assert.equal((probeFacts(mp4) as { duration: number }).duration, 20);
+  });
+
   it("leaves out what ffprobe does not give", () => {
     assert.deepEqual(probeFacts({ streams: [{ codec_type: "video" }], format: { duration: "N/A" } }), {});
   });
