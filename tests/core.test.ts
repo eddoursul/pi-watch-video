@@ -5,23 +5,23 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   attachVideos,
   clock,
   describeFrames,
   describeVideo,
   frameTimes,
+  checkedVideo,
   healthUrl,
-  inMediaPath,
   inputModalities,
   isLaminaHealth,
-  isLocalHost,
   isSharePath,
   isVideoApi,
-  mediaPathOf,
   mediaUrl,
   modelsUrl,
   probeFacts,
+  servedUrl,
   sharedPath,
   sharesOf,
   type Uploads,
@@ -209,61 +209,6 @@ describe("inputModalities", () => {
     assert.equal(inputModalities({ data: [{ id: "m", input_modalities: "video" }] }, "m"), undefined);
     assert.equal(inputModalities({ error: "no" }, "m"), undefined);
     assert.equal(inputModalities(null, "m"), undefined);
-  });
-});
-
-describe("mediaPathOf", () => {
-  it("reads the model's meta.media_path, none where the list names none", () => {
-    const list = (meta: unknown) => ({ data: [{ id: "m", meta, architecture: { input_modalities: ["text"] } }] });
-    assert.equal(mediaPathOf(list({ n_ctx: 8, media_path: "/srv/media" }), "m"), "/srv/media");
-    assert.equal(mediaPathOf(list({ n_ctx: 8, media_path: "/srv/media" }), "another-name"), "/srv/media");
-    assert.equal(mediaPathOf(list({ n_ctx: 8 }), "m"), undefined);
-    assert.equal(mediaPathOf(list({ media_path: "" }), "m"), "");   // (a server that reads no file it is named)
-    assert.equal(mediaPathOf(list(undefined), "m"), undefined);
-    assert.equal(mediaPathOf(null, "m"), undefined);
-  });
-});
-
-describe("inMediaPath", () => {
-  it("takes any path for /", () => {
-    assert.ok(inMediaPath("/etc/x.mkv", "/", false));
-    assert.ok(inMediaPath("E:\\Films\\x.mkv", "/", true));
-    assert.ok(inMediaPath("\\\\nas\\v\\x.mkv", "\\", true));
-  });
-
-  it("takes a folder's files and its subfolders' alone", () => {
-    assert.ok(inMediaPath("/srv/media/x.mkv", "/srv/media", false));
-    assert.ok(inMediaPath("/srv/media/a/b/x.mkv", "/srv/media/", false));
-    assert.ok(inMediaPath("/srv/media/..x.mkv", "/srv/media", false));
-    assert.ok(inMediaPath("/srv/media/a/../x.mkv", "/srv/media", false));
-    assert.ok(!inMediaPath("/srv/media/../x.mkv", "/srv/media", false));
-    assert.ok(!inMediaPath("/srv/media2/x.mkv", "/srv/media", false));
-    assert.ok(!inMediaPath("/srv/Media/x.mkv", "/srv/media", false));
-    assert.ok(!inMediaPath("/srv/media", "/srv/media", false));
-    assert.ok(!inMediaPath("x.mkv", "/srv/media", false));
-    assert.ok(!inMediaPath("/srv/media/x.mkv", "", false));   // none
-    assert.ok(!inMediaPath("E:\\x.mkv", "", true));
-  });
-
-  it("compares without case on Windows, drives and shares as they are", () => {
-    assert.ok(inMediaPath("e:\\films\\Short\\x.mkv", "E:\\Films", true));
-    assert.ok(inMediaPath("E:/Films/x.mkv", "E:\\Films\\", true));
-    assert.ok(inMediaPath("D:\\x.mkv", "D:\\", true));
-    assert.ok(!inMediaPath("D:\\Films\\x.mkv", "E:\\Films", true));
-    assert.ok(inMediaPath("\\\\nas\\video\\x.mkv", "\\\\NAS\\Video", true));
-    assert.ok(!inMediaPath("\\\\nas\\other\\x.mkv", "\\\\nas\\video", true));
-  });
-});
-
-describe("isLocalHost", () => {
-  it("knows this computer's names", () => {
-    for (const url of ["http://127.0.0.1:8082/v1", "http://LOCALHOST:1/v1", "http://[::1]:8082/v1", "http://127.1.2.3"])
-      assert.equal(isLocalHost(url), true, url);
-  });
-
-  it("refuses others", () => {
-    for (const url of ["https://api.openai.com/v1", "http://192.0.2.1:8082/v1", "not a url"])
-      assert.equal(isLocalHost(url), false, url);
   });
 });
 
@@ -495,5 +440,96 @@ describe("uploads", () => {
     assert.equal(sent(), 2, "a new watch sends it again");
     const gone = await uploadedUrl(url, { path: join(dir, "none.mkv"), size: 1, mtimeMs: 1 }, {}, new Map());
     assert.match(gone as string, /failed: /);
+  });
+});
+
+describe("the ways a server reads a file", () => {
+  // a Lamina stand-in: POST /v1/media/check answers by the URL it is asked of (`answers`; none: no file there),
+  // POST /v1/media keeps an upload as u1, GET /v1/media/u1 has it
+  let answers: Record<string, [number, unknown]> = {};
+  const seen: string[] = [];
+  const bodies: unknown[] = [];
+  let media = "";
+  let dir = "";
+  let path = "";
+  let own = "";
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (b: Buffer) => (body += b));
+    req.on("end", () => {
+      let answer: [number, unknown] = [404, { error: { message: "File Not Found" } }];
+      if (req.url === "/v1/media/check") {
+        const j = JSON.parse(body) as { url: string };
+        seen.push(`check ${j.url}`);
+        bodies.push(j);
+        answer = answers[j.url] ?? [400, { error: { code: "media_unreadable", message: `no file at ${j.url}` } }];
+      } else if (req.method === "POST" && req.url === "/v1/media") {
+        seen.push("upload");
+        answer = answers.upload ?? [200, { id: "u1", object: "media", url: "lamina-media:u1", bytes: 1000 }];
+      } else if (req.url === "/v1/media/u1") answer = [200, { id: "u1" }];
+      res.statusCode = answer[0];
+      res.end(JSON.stringify(answer[1]));
+    });
+  });
+  before(async () => {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    media = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/media`;
+    dir = mkdtempSync(join(tmpdir(), "pwv-"));
+    path = join(dir, "a.mkv");
+    writeFileSync(path, Buffer.alloc(1000, 1));
+    own = pathToFileURL(path).href;
+  });
+  after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const serve = (shared?: string, file: { start?: number; end?: number } = {}) => {
+    seen.length = 0;
+    bodies.length = 0;
+    return servedUrl({ media, file: { path, size: 1000, mtimeMs: 1, ...file }, headers: {}, uploads: new Map(),
+      shared: async () => shared });
+  };
+  const sharePath = "\\\\nas\\v\\a.mkv";
+
+  it("takes the file's own path where the server reads that file, its part checked too", async () => {
+    answers = { [own]: [200, { object: "media", url: own, bytes: 1000 }] };
+    assert.deepEqual(await serve(undefined, { start: 60, end: 80 }), { url: own });
+    assert.deepEqual(seen, [`check ${own}`]);
+    assert.deepEqual(bodies, [{ url: own, video_start: 60, video_end: 80 }]);
+  });
+
+  it("takes the share's path where the server reads no file at the file's own", async () => {
+    const unc = pathToFileURL(sharePath).href;
+    answers = { [unc]: [200, { bytes: 1000 }] };
+    assert.deepEqual(await serve(sharePath), { url: unc });
+    assert.deepEqual(seen, [`check ${own}`, `check ${unc}`]);
+  });
+
+  it("uploads the file where the server reads another file at its path (WSL, a container)", async () => {
+    answers = { [own]: [200, { bytes: 999 }], "lamina-media:u1": [200, { bytes: 1000 }] };
+    assert.deepEqual(await serve(), { url: "lamina-media:u1" });
+    assert.deepEqual(seen, [`check ${own}`, "upload", "check lamina-media:u1"]);
+  });
+
+  it("stops at a refusal that holds for every way: the part, a file without its video", async () => {
+    const past = "the video could not be read (its part starts at 12 seconds, past its end: it is 10.0 s long)";
+    answers = { [own]: [400, { error: { type: "invalid_request_error", message: past } }] };
+    assert.equal(await serve(undefined, { start: 12 }), past);
+    assert.deepEqual(seen, [`check ${own}`]);
+  });
+
+  it("says why no way is read", async () => {
+    answers = { upload: [413, { error: { message: "the request body is larger than 256 MiB" } }] };
+    const why = await serve();
+    assert.match(why as string, /^no file at file:.*; its upload to .* was answered 413: the request body is larger/);
+  });
+
+  it("takes a server without the check for one that cannot be shown a video", async () => {
+    answers = { [own]: [404, { error: { message: "not found" } }] };
+    assert.match((await serve()) as string, /answered 404: the server is a Lamina without the video check$/);
+    assert.deepEqual(seen, [`check ${own}`]);
+    const gone = await checkedVideo("http://127.0.0.1:1/v1/media/check", own, {}, {});
+    assert.equal(gone.ok, false);
+    assert.match((gone as { why: string }).why, /could not be asked/);
   });
 });

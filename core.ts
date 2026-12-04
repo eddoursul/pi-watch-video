@@ -4,8 +4,7 @@
  */
 
 import { openAsBlob } from "node:fs";
-import { hostname, networkInterfaces } from "node:os";
-import { posix, win32 } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /** A watched video, as its tool result's details keep it. */
 export interface VideoDetails {
@@ -129,6 +128,92 @@ export async function uploadedUrl(
   } catch (e) {
     return `its upload to ${url} failed: ${(e as Error).message}`;
   }
+}
+
+/** What a Lamina server's check (POST /v1/media/check) says of a video's URL and part: it reads it (`bytes`: the size
+ *  of the file it reads, where it reads one), it reads no file there (`unreadable`: another way may do: a share's
+ *  path, an upload), or why not (any other refusal: the part, the file's video, a server without the check). */
+export type Checked = { ok: true; bytes?: number } | { ok: false; unreadable: boolean; why: string };
+
+/** A video's URL and part as a Lamina server's check (`url`: its POST /v1/media/check) plans them for a request. */
+export async function checkedVideo(
+  url: string,
+  video: string,
+  part: Pick<VideoDetails, "start" | "end">,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Checked> {
+  const body: Json = { url: video };
+  if (part.start !== undefined) body.video_start = part.start;
+  if (part.end !== undefined) body.video_end = part.end;
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    const j = (await r.json().catch(() => undefined)) as Json | undefined;
+    if (r.ok) return { ok: true, bytes: typeof j?.bytes === "number" ? j.bytes : undefined };
+    if (r.status === 404)
+      return { ok: false, unreadable: false, why: `${url} answered 404: the server is a Lamina without the video check` };
+    const error = j?.error as Json | undefined;
+    const why = typeof error?.message === "string" ? error.message : `${url} answered ${r.status}`;
+    return { ok: false, unreadable: error?.code === "media_unreadable", why };
+  } catch (e) {
+    return { ok: false, unreadable: false, why: `${url} could not be asked: ${(e as Error).message}` };
+  }
+}
+
+/** What {@link servedUrl} needs. */
+export interface Serving {
+  /** The server's uploads, POST /v1/media ({@link mediaUrl}); its check is that and `/check`. */
+  media: string;
+  file: Pick<VideoDetails, "path" | "size" | "mtimeMs" | "start" | "end">;
+  headers: Record<string, string>;
+  uploads: Uploads;
+  /** The file's network path, where a shared folder or mapped drive of this computer holds it: asked only where the
+   *  server reads no file at the file's own path. */
+  shared: () => Promise<string | undefined>;
+  /** The turn's (Esc): every request ends with it. */
+  signal?: AbortSignal;
+  /** A new watch: an upload the server refused before is tried again. */
+  again?: boolean;
+}
+
+/**
+ * The URL a Lamina server reads a file's video by, each way checked by the server before it is taken (POST
+ * /v1/media/check: the request's own planning, the part's too): the file's own path (a server on this computer, or one
+ * that sees the same path: the file it reads must be the same size), its network share's path, else an upload (sent
+ * once, named by its reference). A refusal other than "it reads no file there" holds for every way and is the answer;
+ * where no way is read, why each was not.
+ */
+export async function servedUrl(s: Serving): Promise<{ url: string } | string> {
+  const check = `${s.media}/check`;
+  const unread: string[] = [];
+  /** the server's verdict on one way: its URL, undefined (it reads no such file: the next way), or why not */
+  const way = async (url: string, size?: number): Promise<{ url: string } | string | undefined> => {
+    const c = await checkedVideo(check, url, s.file, s.headers, s.signal);
+    if (!c.ok) {
+      if (!c.unreadable) return c.why;
+      unread.push(c.why);
+      return undefined;
+    }
+    if (size === undefined || c.bytes === size) return { url };
+    unread.push(`the server reads another file at ${url} (${c.bytes ?? "no size given"}, not ${size} bytes)`);
+    return undefined;
+  };
+  const own = pathToFileURL(s.file.path).href;
+  const read = await way(own, s.file.size);
+  if (read !== undefined) return read;
+  const unc = await s.shared();
+  if (unc !== undefined && pathToFileURL(unc).href !== own) {
+    const shared = await way(pathToFileURL(unc).href, s.file.size);
+    if (shared !== undefined) return shared;
+  }
+  const up = await uploadedUrl(s.media, s.file, s.headers, s.uploads, s.signal, s.again);
+  if (typeof up === "string") return [...unread, up].join("; ");
+  return (await way(up.url)) ?? unread.join("; ");
 }
 
 /** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape; a
@@ -266,20 +351,6 @@ export function sharesOf(cim: unknown, host: string): Share[] {
   return out;
 }
 
-/** Whether a base URL's host is this computer, whose files the server can then read. */
-export function isLocalHost(baseUrl: string): boolean {
-  let host: string;
-  try {
-    host = new URL(baseUrl).hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
-  } catch {
-    return false;
-  }
-  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(\.\d+){3}$/.test(host))
-    return true;
-  if (host === hostname().toLowerCase()) return true;
-  return Object.values(networkInterfaces()).some((list) => list?.some((a) => a.address.toLowerCase() === host));
-}
-
 function modalitiesOf(entry: Json): string[] | undefined {
   const list = (entry.architecture as Json | undefined)?.input_modalities ?? entry.input_modalities;
   return Array.isArray(list) && list.every((m) => typeof m === "string") ? list : undefined;
@@ -309,31 +380,6 @@ function modelEntry(list: unknown, modelId: string): Json | undefined {
 export function inputModalities(list: unknown, modelId: string): string[] | undefined {
   const entry = modelEntry(list, modelId);
   return entry && modalitiesOf(entry);
-}
-
-/**
- * The folder whose files alone the model's server reads (Lamina's `--media-path`: its entry's `meta.media_path`; "":
- * none, a server listening beyond its computer without one). Undefined where the list names none: the server reads
- * any file it is named.
- */
-export function mediaPathOf(list: unknown, modelId: string): string | undefined {
-  const p = (modelEntry(list, modelId)?.meta as Json | undefined)?.media_path;
-  return typeof p === "string" ? p : undefined;
-}
-
-/**
- * Whether the server reads `path` under its media folder: any path where the folder is "/" (or "\\"), else a path in
- * the folder or below it, by the paths' text with ".." resolved (as the server compares them), without case on
- * Windows.
- */
-export function inMediaPath(path: string, mediaPath: string, windows: boolean): boolean {
-  if (mediaPath === "/" || mediaPath === "\\") return true;
-  const p = windows ? win32 : posix;
-  const fold = (s: string) => (windows ? s.toLowerCase() : s);
-  const dir = fold(p.normalize(mediaPath)), file = fold(p.normalize(path));
-  if (!p.isAbsolute(file) || !p.isAbsolute(dir)) return false;
-  const rel = p.relative(dir, file);
-  return rel !== "" && rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }
 
 /** ffprobe's entries for a file whose facts {@link probeFacts} reads (`-show_entries`, with `-of json`). */
