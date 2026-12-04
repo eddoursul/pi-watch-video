@@ -294,7 +294,8 @@ function isWatched<T>(m: T): m is T & Watched {
 }
 
 export default function watchVideo(pi: ExtensionAPI) {
-  /** The videos the `context` hook chose for its request, which the request hook attaches. */
+  /** The videos the `context` hook chose for its request, which the request hook attaches (to that request and to
+   *  pi's cache warming's replays of it). */
   let pending: { model: string; api: VideoApi; videos: Map<string, VideoPart> } | undefined;
 
   pi.registerTool({
@@ -349,30 +350,35 @@ export default function watchVideo(pi: ExtensionAPI) {
   });
 
   pi.on("context", async (event, ctx) => {
-    pending = undefined;
-    const watched = event.messages.filter(isWatched);
-    if (watched.length === 0) return undefined;
-    const input = await videoInput(ctx, false);
-    const videos = new Map<string, VideoPart>();
-    let noted = false;
-    for (const m of watched) {
-      const shown = typeof input === "string" ? input : await videoUrl(ctx, m.details, input);
-      if (typeof shown === "string") {
-        m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
-        noted = true;
-      } else {
-        const { path, start, end } = m.details;
-        videos.set(m.toolCallId, { path, url: shown.url, start, end });
+    let next: typeof pending;
+    try {
+      const watched = event.messages.filter(isWatched);
+      if (watched.length === 0) return undefined;
+      const input = await videoInput(ctx, false);
+      const videos = new Map<string, VideoPart>();
+      let noted = false;
+      for (const m of watched) {
+        const shown = typeof input === "string" ? input : await videoUrl(ctx, m.details, input);
+        if (typeof shown === "string") {
+          m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
+          noted = true;
+        } else {
+          const { path, start, end } = m.details;
+          videos.set(m.toolCallId, { path, url: shown.url, start, end });
+        }
       }
+      if (videos.size > 0 && typeof input !== "string" && ctx.model)
+        next = { model: ctx.model.id, api: input.api, videos };
+      return noted ? { messages: event.messages } : undefined;
+    } finally {
+      // (set once settled: meanwhile a replay of the request before is given that request's videos)
+      pending = next;
     }
-    if (videos.size > 0 && typeof input !== "string" && ctx.model)
-      pending = { model: ctx.model.id, api: input.api, videos };
-    return noted ? { messages: event.messages } : undefined;
   });
 
+  // pending is kept after the request: pi's cache warming sends the same request again through this hook
   pi.on("before_provider_request", (event) => {
     const p = pending;
-    pending = undefined;
     if (!p || (event.payload as { model?: unknown } | null)?.model !== p.model) return undefined;
     return attachVideos(event.payload, p.videos, p.api);
   });
