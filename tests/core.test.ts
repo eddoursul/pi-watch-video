@@ -479,12 +479,20 @@ describe("uploads", () => {
     assert.deepEqual(await uploadedUrl(url, { ...file, mtimeMs: 6 }, auth, uploads), { url: "lamina-media:id1" });
   });
 
-  it("says why where the server takes no uploads", async () => {
+  it("says why where the server takes no uploads, and does not send a file it refused again", async () => {
     const path = join(dir, "w.mkv");
     writeFileSync(path, "x");
-    const why = await uploadedUrl(url.replace("/media", "/nothing"), { path, size: 1, mtimeMs: 1 }, {}, new Map());
+    const file = { path, size: 1, mtimeMs: 1 };
+    const nothing = url.replace("/media", "/nothing");
+    const uploads: Uploads = new Map();
+    const sent = () => seen.filter((s) => s.startsWith("POST /v1/nothing")).length;
+    const why = await uploadedUrl(nothing, file, {}, uploads);
     assert.equal(typeof why, "string");
     assert.match(why as string, /was answered 404: not here$/);
+    assert.equal(await uploadedUrl(nothing, file, {}, uploads), why);
+    assert.equal(sent(), 1, "a refused file is not sent again");
+    assert.equal(await uploadedUrl(nothing, file, {}, uploads, undefined, true), why);
+    assert.equal(sent(), 2, "a new watch sends it again");
     const gone = await uploadedUrl(url, { path: join(dir, "none.mkv"), size: 1, mtimeMs: 1 }, {}, new Map());
     assert.match(gone as string, /failed: /);
   });

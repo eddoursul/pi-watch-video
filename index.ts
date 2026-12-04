@@ -173,13 +173,15 @@ function localShares(): Promise<Share[]> {
 const uploads: Uploads = new Map();
 
 /** The URL the model's server reads a file by: its path on this computer's server, else its network path's (each
- *  where the server's media folder, if it names one, holds it), else an upload to the server (sent once); or why
- *  there is none (a server that is not Lamina, which reads these otherwise or not at all: isLaminaHealth). */
+ *  where the server's media folder, if it names one, holds it), else an upload to the server (sent once; `again`:
+ *  where it refused it before too); or why there is none (a server that is not Lamina, which reads these otherwise or
+ *  not at all: isLaminaHealth). */
 async function serverUrl(
   ctx: ExtensionContext,
   input: Pick<VideoInput, "api" | "local" | "mediaPath" | "lamina">,
   file: Pick<VideoDetails, "path" | "size" | "mtimeMs">,
   signal?: AbortSignal,
+  again = false,
 ): Promise<{ url: string } | string> {
   if (!input.lamina) {
     const health = ctx.model ? healthUrl(ctx.model.baseUrl, input.api) : "its /health";
@@ -194,7 +196,7 @@ async function serverUrl(
   const model = ctx.model;
   if (!model) return "no model is selected";
   const url = mediaUrl(model.baseUrl, input.api);
-  const up = await uploadedUrl(url, file, await authHeaders(ctx, model, input.api), uploads, signal);
+  const up = await uploadedUrl(url, file, await authHeaders(ctx, model, input.api), uploads, signal, again);
   if (typeof up !== "string") return up;
   if (!input.local && !unc) return `the model's server is on another computer, the file on no network share, and ${up}`;
   return input.mediaPath
@@ -331,7 +333,8 @@ export default function watchVideo(pi: ExtensionAPI) {
       if (length !== undefined && start !== undefined && start >= length)
         throw new Error(`The video is ${clock(length)} long: its part cannot start at ${clock(start)}`);
       const input = await videoInput(ctx, true);
-      const shown = typeof input === "string" ? undefined : await serverUrl(ctx, input, details, signal);
+      // (a new watch: an upload the server refused before is tried again)
+      const shown = typeof input === "string" ? undefined : await serverUrl(ctx, input, details, signal, true);
       const why = typeof input === "string" ? "the model takes no video" : typeof shown === "string" ? shown : undefined;
       if (why === undefined && typeof input !== "string")
         return { content: [{ type: "text", text: describeVideo(details, input.sound) }], details };

@@ -82,14 +82,16 @@ export function within(ms: number, signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
 }
 
-/** The files a server was sent, by its upload URL and the file (path, size and time): the server's id for each. */
-export type Uploads = Map<string, string>;
+/** The files a server was sent, by its upload URL and the file (path, size and time): the server's id for each, or
+ *  why it refused the file (an answer of 4xx: a file over its request limit, a server without uploads). */
+export type Uploads = Map<string, { id: string } | { refused: string }>;
 
 /**
  * The file sent once to a server that keeps uploads (Lamina: POST /v1/media, the bytes as the body), named after
  * that by the reference it answers (`lamina-media:<id>`); a file sent before is checked there first (GET
  * /v1/media/<id>) and sent again where the server no longer has it (restarted, or its room taken by later uploads).
- * Its URL, or why there is none (a server that takes no uploads, a file over its request limit).
+ * Its URL, or why there is none (a server that takes no uploads, a file over its request limit). A file the server
+ * refused is not sent again unless `again` (a new watch); a failure to reach the server is not remembered.
  */
 export async function uploadedUrl(
   url: string,
@@ -97,15 +99,17 @@ export async function uploadedUrl(
   headers: Record<string, string>,
   uploads: Uploads,
   signal?: AbortSignal,
+  again = false,
 ): Promise<{ url: string } | string> {
   const key = [url, file.path, file.size, file.mtimeMs].join("\n");
   const known = uploads.get(key);
+  if (known && "refused" in known && !again) return known.refused;
   try {
-    if (known !== undefined) {
-      const r = await fetch(`${url}/${known}`, { headers, signal: within(10_000, signal) });
-      if (r.ok) return { url: `lamina-media:${known}` };
-      uploads.delete(key);
+    if (known && "id" in known) {
+      const r = await fetch(`${url}/${known.id}`, { headers, signal: within(10_000, signal) });
+      if (r.ok) return { url: `lamina-media:${known.id}` };
     }
+    uploads.delete(key);
     const r = await fetch(url, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/octet-stream" },
@@ -113,18 +117,19 @@ export async function uploadedUrl(
       signal,
     });
     if (!r.ok) {
-      const why = ((await r.json().catch(() => undefined)) as { error?: { message?: string } } | undefined)?.error;
-      return `its upload to ${url} was answered ${r.status}${why?.message ? `: ${why.message}` : ""}`;
+      const error = ((await r.json().catch(() => undefined)) as { error?: { message?: string } } | undefined)?.error;
+      const why = `its upload to ${url} was answered ${r.status}${error?.message ? `: ${error.message}` : ""}`;
+      if (r.status >= 400 && r.status < 500) uploads.set(key, { refused: why });
+      return why;
     }
     const j = (await r.json()) as { id?: unknown; url?: unknown };
     if (typeof j.id !== "string" || typeof j.url !== "string") return `${url} did not answer an upload's reference`;
-    uploads.set(key, j.id);
+    uploads.set(key, { id: j.id });
     return { url: j.url };
   } catch (e) {
     return `its upload to ${url} failed: ${(e as Error).message}`;
   }
 }
-
 
 /** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape; a
  *  part of it by qwen-vl-utils' `video_start` and `video_end` (seconds), which Lamina reads beside either. */
