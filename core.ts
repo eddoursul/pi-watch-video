@@ -75,6 +75,13 @@ export function isLaminaHealth(health: unknown): boolean {
   return (health as Json | null)?.service === "lamina";
 }
 
+type Json = Record<string, unknown>;
+
+/** A request's signal: `signal` (the turn's: Esc), and `ms` at most. */
+export function within(ms: number, signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+}
+
 /** The files a server was sent, by its upload URL and the file (path, size and time): the server's id for each. */
 export type Uploads = Map<string, string>;
 
@@ -95,7 +102,7 @@ export async function uploadedUrl(
   const known = uploads.get(key);
   try {
     if (known !== undefined) {
-      const r = await fetch(`${url}/${known}`, { headers, signal: AbortSignal.timeout(10_000) });
+      const r = await fetch(`${url}/${known}`, { headers, signal: within(10_000, signal) });
       if (r.ok) return { url: `lamina-media:${known}` };
       uploads.delete(key);
     }
@@ -118,7 +125,6 @@ export async function uploadedUrl(
   }
 }
 
-type Json = Record<string, unknown>;
 
 /** A video's label and part: OpenAI's `video_url` part, or a `video` block of an Anthropic image block's shape; a
  *  part of it by qwen-vl-utils' `video_start` and `video_end` (seconds), which Lamina reads beside either. */

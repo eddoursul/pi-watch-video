@@ -202,11 +202,12 @@ async function serverUrl(
     : `the model's server reads no file it is named (it listens beyond its computer), and ${up}`;
 }
 
-/** The URL a watched video is attached by now, or why it is not shown. */
+/** The URL a watched video is attached by now, or why it is not shown; `signal`: the turn's (an upload ends with it). */
 async function videoUrl(
   ctx: ExtensionContext,
   d: VideoDetails,
   input: VideoInput,
+  signal: AbortSignal | undefined,
 ): Promise<{ url: string } | string> {
   try {
     const s = await stat(d.path);
@@ -214,7 +215,7 @@ async function videoUrl(
   } catch {
     return "the file is no longer there";
   }
-  return serverUrl(ctx, input, d);
+  return serverUrl(ctx, input, d, signal);
 }
 
 function resolvePath(input: string, cwd: string): string {
@@ -358,7 +359,7 @@ export default function watchVideo(pi: ExtensionAPI) {
       const videos = new Map<string, VideoPart>();
       let noted = false;
       for (const m of watched) {
-        const shown = typeof input === "string" ? input : await videoUrl(ctx, m.details, input);
+        const shown = typeof input === "string" ? input : await videoUrl(ctx, m.details, input, ctx.signal);
         if (typeof shown === "string") {
           m.content.push({ type: "text", text: `[The video is not shown: ${shown}.]` });
           noted = true;
